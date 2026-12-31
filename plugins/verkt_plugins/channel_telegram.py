@@ -24,18 +24,38 @@ from verkt.domain import models as dm
 from verkt.domain.security import norm_path
 from verkt.memory.dream import DreamConsolidator
 from verkt.memory.store import BitemporalMemoryStore
+from verkt.security.pep import is_secret_path
+from verkt.security.sanitizer import clean_cut_redact
 from verkt.storage.engine import SqliteEngine
 from verkt.storage.stores import SqliteSecurityAuditStore
+from verkt_plugins.host_ops import is_denied_host_path
 from verkt_plugins.runner import BackendName, run_agent_task
+from verkt_plugins.tg_approvals import ApprovalTaskManager
 
 _NAMESPACE = "telegram"
 _VALID_BACKENDS = frozenset({"openai", "anthropic", "cli-gemini", "cli-claude", "cli-codex", "cli-custom"})
+_CONTROL_CMDS = frozenset({"/approve", "/deny", "/cancel", "/start", "/help", "/status"})
+_FORBIDDEN_CD = frozenset(Path(p) for p in ("/", "/etc", "/proc", "/sys", "/dev", "/boot", "/usr", "/var"))
 _MAX_CHUNK_LEN, _MAX_HISTORY, _PROMPT_HISTORY, _TURN_CLIP, _MAX_SESSIONS = 3900, 20, 4, 800, 256
 SessionKey = tuple[int, int | None]
 
 
 def _now_ms() -> int:
     return max(1, int(time.time() * 1000))
+
+
+def _lru_get[T](store: OrderedDict[SessionKey, T], key: SessionKey, default: T) -> T:
+    if key in store:
+        store.move_to_end(key)
+        return store[key]
+    return default
+
+
+def _lru_set[T](store: OrderedDict[SessionKey, T], key: SessionKey, val: T) -> None:
+    store[key] = val
+    store.move_to_end(key)
+    while len(store) > _MAX_SESSIONS:
+        store.popitem(last=False)
 
 
 def _redact_token(text: str, token: str) -> str:
@@ -86,6 +106,11 @@ class TelegramConfig:
     timeout_sec: float = 90.0
     api_base: str = "https://api.telegram.org"
     poll_timeout_sec: int = 25
+    enable_host_ops: bool = False
+    allow_network: bool = False
+    deny_paths: tuple[str, ...] = ()
+    protected_units: tuple[str, ...] = ()
+    approval_timeout_sec: float = 120.0
 
     def __post_init__(self) -> None:
         tok, base = cast(object, self.bot_token), cast(object, self.api_base)
@@ -95,20 +120,26 @@ class TelegramConfig:
             raise ValueError("allowed_user_ids must be a non-empty frozenset of positive ints")
         if any(type(uid) is not int or uid <= 0 for uid in self.allowed_user_ids):
             raise ValueError("allowed_user_ids must contain only positive ints")
-        for pname, raw_p in (("workspace", cast(object, self.workspace)), ("state_dir", cast(object, self.state_dir))):
-            if not isinstance(raw_p, (Path, str)):
-                raise ValueError(f"{pname} must be a Path")
-            if isinstance(raw_p, str) and (not raw_p.strip() or "\x00" in raw_p):
-                raise ValueError(f"{pname} must be a non-empty Path")
+        for pn, rp in (("workspace", cast(object, self.workspace)), ("state_dir", cast(object, self.state_dir))):
+            if not isinstance(rp, (Path, str)) or (isinstance(rp, str) and (not rp.strip() or "\x00" in rp)):
+                raise ValueError(f"{pn} must be a non-empty Path")
         ws, st = norm_path(str(self.workspace)), norm_path(str(self.state_dir))
         if not ws.is_dir() or st.is_relative_to(ws):
             raise ValueError(f"Invalid workspace/state_dir: ws={ws}, state_dir={st} (must exist & stay outside ws)")
         if not isinstance(cast(object, self.backend), str) or self.backend not in _VALID_BACKENDS:
             raise ValueError(f"Unsupported backend: {self.backend!r}")
-        if type(self.readonly) is not bool or type(self.stop_gate) is not bool:
-            raise ValueError("readonly and stop_gate must be booleans")
+        for bn, bv in (("readonly", self.readonly), ("stop_gate", self.stop_gate),
+                       ("enable_host_ops", self.enable_host_ops), ("allow_network", self.allow_network)):
+            if type(bv) is not bool:
+                raise ValueError(f"{bn} must be a boolean")
         dm.require_pos_finite_float("timeout_sec", self.timeout_sec)
         dm.require_pos_int("poll_timeout_sec", self.poll_timeout_sec)
+        dm.require_pos_finite_float("approval_timeout_sec", self.approval_timeout_sec)
+        for sn, sv in (("deny_paths", self.deny_paths), ("protected_units", self.protected_units)):
+            if not isinstance(cast(object, sv), tuple) or any(
+                not isinstance(cast(object, x), str) or not x.strip() or "\x00" in x for x in sv
+            ):
+                raise ValueError(f"{sn} must be a tuple of non-empty strings without NUL")
         if not isinstance(base, str) or not base.strip().startswith(("http://", "https://")):
             raise ValueError(f"api_base must be an http(s) URL, got {self.api_base!r}")
         for k, v in (("workspace", ws), ("state_dir", st), ("api_base", base.strip().rstrip("/"))):
@@ -125,10 +156,13 @@ class TelegramChannelBot:
         self._db = SqliteEngine(cfg.state_dir / "verkt.db")
         self._memory, self._dream = BitemporalMemoryStore(self._db), DreamConsolidator(self._db)
         self._audit, self._gate = SqliteSecurityAuditStore(self._db), AstStopGate()
+        self._approvals = ApprovalTaskManager()
         self._client: httpx.AsyncClient | None = None
         self._locks: OrderedDict[int, asyncio.Lock] = OrderedDict()
         self._history: OrderedDict[SessionKey, list[tuple[str, str]]] = OrderedDict()
         self._ro_override: OrderedDict[SessionKey, bool] = OrderedDict()
+        self._ws_override: OrderedDict[SessionKey, Path] = OrderedDict()
+        self._net_override: OrderedDict[SessionKey, bool] = OrderedDict()
         self._offset: int | None = None
         self._started, self._closed = False, False
 
@@ -143,10 +177,13 @@ class TelegramChannelBot:
             return
         self._closed, self._started, client, self._client = True, False, self._client, None
         try:
-            if client is not None:
-                await client.aclose()
+            await self._approvals.close()
         finally:
-            await self._db.close()
+            try:
+                if client is not None:
+                    await client.aclose()
+            finally:
+                await self._db.close()
 
     async def __aenter__(self) -> TelegramChannelBot:
         await self.start()
@@ -156,10 +193,13 @@ class TelegramChannelBot:
         await self.close()
 
     def _is_readonly(self, skey: SessionKey) -> bool:
-        if skey in self._ro_override:
-            self._ro_override.move_to_end(skey)
-            return self._ro_override[skey]
-        return self._cfg.readonly
+        return _lru_get(self._ro_override, skey, self._cfg.readonly)
+
+    def _active_ws(self, skey: SessionKey) -> Path:
+        return _lru_get(self._ws_override, skey, self._cfg.workspace)
+
+    def _net_on(self, skey: SessionKey) -> bool:
+        return self._cfg.allow_network and _lru_get(self._net_override, skey, True)
 
     def _get_lock(self, chat_id: int) -> asyncio.Lock:
         lock = self._locks.setdefault(chat_id, asyncio.Lock())
@@ -211,20 +251,69 @@ class TelegramChannelBot:
         except Exception as exc:
             self._log_err("typing failed", exc)
 
+    def _handle_cd(self, arg: str, skey: SessionKey) -> str:
+        raw = arg.strip()
+        if not raw:
+            return f"workspace: {self._active_ws(skey)}"
+        if "\x00" in raw:
+            return "Rejected /cd: invalid path."
+        cand = Path(raw).expanduser()
+        cand = cand if cand.is_absolute() else self._active_ws(skey) / cand
+        try:
+            p = norm_path(str(cand))
+        except ValueError:
+            return "Rejected /cd: invalid path."
+        st = self._cfg.state_dir
+        if not p.is_dir():
+            return f"Rejected /cd: not an existing directory: {p}"
+        if st.is_relative_to(p) or p.is_relative_to(st):
+            return "Rejected /cd: workspace cannot overlap state_dir."
+        if p in _FORBIDDEN_CD or is_secret_path(str(p), "/") or is_denied_host_path(str(p), self._cfg.deny_paths):
+            return f"Rejected /cd: forbidden path: {p}"
+        _lru_set(self._ws_override, skey, p)
+        return f"Workspace changed to: {p}"
+
+    def _handle_net(self, arg: str, skey: SessionKey) -> str:
+        mode = arg.strip().lower()
+        if not mode:
+            cur = "ON" if self._net_on(skey) else "OFF"
+            ceil = "ON" if self._cfg.allow_network else "OFF"
+            return f"network: {cur} (ceiling: {ceil})"
+        if mode == "off":
+            _lru_set(self._net_override, skey, False)
+            return "Session network set to OFF."
+        if mode == "on":
+            if not self._cfg.allow_network:
+                return "Rejected /net on: bot was launched without --allow-network."
+            _lru_set(self._net_override, skey, True)
+            return "Session network set to ON."
+        return "Usage: /net [on|off]"
+
     async def _handle_command(self, cmd: str, arg: str, *, uid: int, chat_id: int, skey: SessionKey) -> str:
-        ro = self._is_readonly(skey)
+        ro, ws = self._is_readonly(skey), self._active_ws(skey)
         if cmd in ("/start", "/help"):
             return (
-                f"Verkt Telegram Channel ({'RO' if ro else 'RW'} · {self._cfg.backend})\n"
-                "Commands: /status, /remember <key> = <value>, /memory [query], "
-                "/dream, /rollback <dream_id>, /gate, /ro, /rw, /reset"
+                f"Verkt Telegram Channel ({'RO' if ro else 'RW'} · {self._cfg.backend})\nCommands:\n"
+                "/status · /cd [path] · /net [on|off]\n/ro · /rw · /cancel · /reset\n"
+                "/approve <id> · /deny <id>\n/remember <key> = <value> · /memory [query]\n"
+                "/dream · /rollback <dream_id> · /gate"
             )
         if cmd == "/status":
             facts = await self._memory.recall(dm.MemoryQuery(namespace=_NAMESPACE, query_text="", limit=1000))
             return (
-                f"workspace: {self._cfg.workspace}\nbackend: {self._cfg.backend}\nmode: {'RO' if ro else 'RW'}\n"
+                f"workspace: {ws}\nbackend: {self._cfg.backend}\nmode: {'RO' if ro else 'RW'}\n"
+                f"network: {'ON' if self._net_on(skey) else 'OFF'}\n"
+                f"host_ops: {'ON' if self._cfg.enable_host_ops else 'OFF'}\n"
                 f"trusted_facts: {len(facts)}\nhistory_pairs: {len(self._history.get(skey, []))}"
             )
+        if cmd in ("/approve", "/deny"):
+            return self._approvals.resolve(chat_id, arg, approve=(cmd == "/approve"), uid=uid)
+        if cmd == "/cancel":
+            return "Cancelled active run." if self._approvals.cancel_chat(chat_id) else "No active run in this chat."
+        if cmd == "/cd":
+            return self._handle_cd(arg, skey)
+        if cmd == "/net":
+            return self._handle_net(arg, skey)
         if cmd == "/remember":
             key, sep, val = arg.partition("=")
             key, val = key.strip(), val.strip()
@@ -238,7 +327,7 @@ class TelegramChannelBot:
             ))
             return f"Remembered (TRUSTED): {key} = {val}"
         if cmd == "/memory":
-            q = dm.MemoryQuery(namespace=_NAMESPACE, query_text=arg.strip(), include_quarantined=False, limit=8)
+            q = dm.MemoryQuery(_NAMESPACE, arg.strip(), include_quarantined=False, limit=8)
             facts = await self._memory.recall(q)
             return "\n".join(f"- {f.entity_key} = {f.value_text}" for f in facts) if facts else "No TRUSTED memories."
         if cmd == "/dream":
@@ -254,40 +343,55 @@ class TelegramChannelBot:
                 return f"Rollback failed: {exc}"
             return f"Rolled back dream_id: {dream_id}"
         if cmd == "/gate":
-            ok, violations = await asyncio.to_thread(self._gate.verify_worktree, str(self._cfg.workspace))
+            ok, violations = await asyncio.to_thread(self._gate.verify_worktree, str(ws))
             if ok:
                 return "Stop-Gate: PASS (0 violations)"
             return f"Stop-Gate: FAIL ({len(violations)} violation(s))\n" + "\n".join(f"- {v}" for v in violations[:20])
         if cmd in ("/ro", "/rw"):
-            self._ro_override[skey] = cmd == "/ro"
-            self._ro_override.move_to_end(skey)
-            while len(self._ro_override) > _MAX_SESSIONS:
-                self._ro_override.popitem(last=False)
+            _lru_set(self._ro_override, skey, cmd == "/ro")
             return f"Session mode set to {'RO (read-only)' if cmd == '/ro' else 'RW (read-write)'}."
         if cmd == "/reset":
             self._history.pop(skey, None)
             return "Session dialogue history cleared (SQLite memory preserved)."
         return f"Unknown command: {cmd}. Send /help for available commands."
 
-    async def _handle_text(self, text: str, *, chat_id: int, thread_id: int | None, skey: SessionKey) -> str:
+    async def _handle_text(
+        self, text: str, *, chat_id: int, thread_id: int | None, skey: SessionKey,
+        cancel_event: asyncio.Event | None = None,
+    ) -> str:
         await self._send_typing(chat_id, thread_id=thread_id)
-        q = dm.MemoryQuery(namespace=_NAMESPACE, query_text=text, include_quarantined=False, limit=5)
-        facts = await self._memory.recall(q)
-        sections: list[str] = []
-        if facts:
-            sections.append("[Trusted Memory]\n" + "\n".join(f"- {f.entity_key}: {f.value_text}" for f in facts))
+        facts = await self._memory.recall(dm.MemoryQuery(_NAMESPACE, text, include_quarantined=False, limit=5))
+        sections = (
+            ["[Trusted Memory]\n" + "\n".join(f"- {f.entity_key}: {f.value_text}" for f in facts)] if facts else []
+        )
         if skey in self._history:
             self._history.move_to_end(skey)
         if recent := self._history.get(skey, [])[-_PROMPT_HISTORY:]:
             hist_s = "\n\n".join(f"User: {u[:_TURN_CLIP]}\nAssistant: {a[:_TURN_CLIP]}" for u, a in recent)
             sections.append(f"[Recent Dialogue]\n{hist_s}")
         sections.append(f"[User Message]\n{text}")
-        ro, t0 = self._is_readonly(skey), time.monotonic()
+        ws, ro, net = self._active_ws(skey), self._is_readonly(skey), self._net_on(skey)
+        use_gate, t0 = (self._cfg.stop_gate and (ws / ".git").exists()), time.monotonic()
+
+        async def _approve(intent: dm.ToolIntent, decision: dm.PolicyDecision) -> str | None:
+            r_args = _redact_token(clean_cut_redact(intent.args_canonical_json)[0], self._cfg.bot_token)[:1500]
+            msg = (
+                f"Approval required\ntool: {intent.tool_name}\nreason: {decision.reason}\n"
+                f"taint: {intent.taint_at_call.value}\nargs: {r_args}\n/approve {{req_id}}\n/deny {{req_id}}"
+            )
+            return await self._approvals.request_approval(
+                chat_id, lambda m: self._send_message(chat_id, m, thread_id=thread_id),
+                msg, timeout_sec=self._cfg.approval_timeout_sec,
+            )
+
         try:
             res = await run_agent_task(
-                prompt="\n\n".join(sections), workspace=self._cfg.workspace, state_dir=self._cfg.state_dir,
+                prompt="\n\n".join(sections), workspace=ws, state_dir=self._cfg.state_dir,
                 backend=self._cfg.backend, model=self._cfg.model, cli_bin=self._cfg.cli_bin,
-                readonly=ro, stop_gate=self._cfg.stop_gate, timeout_sec=self._cfg.timeout_sec,
+                readonly=ro, stop_gate=use_gate, timeout_sec=self._cfg.timeout_sec,
+                allow_network=net, enable_host_ops=self._cfg.enable_host_ops,
+                host_deny_paths=self._cfg.deny_paths, protected_units=self._cfg.protected_units,
+                mandate_approver=_approve, cancel_event=cancel_event,
             )
         except Exception as exc:
             return f"Agent run failed ({type(exc).__name__}): {_redact_token(str(exc), self._cfg.bot_token)}"
@@ -301,7 +405,7 @@ class TelegramChannelBot:
         gate_ch = "✓" if bool(res.get("stop_gate_passed", False)) else "✗"
         return f"{body}\n\n⚡ Verkt · {elapsed:.1f}s · {tok} tok · bwrap {'RO' if ro else 'RW'} · gate {gate_ch}"
 
-    async def handle_update(self, update: dict[str, Any]) -> None:
+    async def handle_update(self, update: dict[str, Any], *, background_text: bool = False) -> None:
         if not self._started:
             await self.start()
         if not isinstance(cast(object, update), dict) or not isinstance(msg_obj := update.get("message"), dict):
@@ -322,17 +426,32 @@ class TelegramChannelBot:
         raw_tid = msg.get("message_thread_id")
         thread_id = raw_tid if (type(raw_tid) is int and raw_tid > 0) else None
         skey: SessionKey = (chat_id, thread_id)
-        async with self._get_lock(chat_id):
-            if text.startswith("/"):
-                head, _, tail = text.partition(" ")
-                reply = await self._handle_command(
-                    head.split("@", 1)[0].lower(), tail, uid=uid, chat_id=chat_id, skey=skey,
+        if text.startswith("/"):
+            head, _, tail = text.partition(" ")
+            cmd = head.split("@", 1)[0].lower()
+            if cmd in _CONTROL_CMDS:
+                reply = await self._handle_command(cmd, tail, uid=uid, chat_id=chat_id, skey=skey)
+                await self._send_message(chat_id, reply, thread_id=thread_id)
+                return
+            async with self._get_lock(chat_id):
+                reply = await self._handle_command(cmd, tail, uid=uid, chat_id=chat_id, skey=skey)
+                await self._send_message(chat_id, reply, thread_id=thread_id)
+            return
+        async def _run_text(cancel_ev: asyncio.Event | None = None) -> None:
+            async with self._get_lock(chat_id):
+                reply = await self._handle_text(
+                    text, chat_id=chat_id, thread_id=thread_id, skey=skey, cancel_event=cancel_ev,
                 )
-            else:
-                reply = await self._handle_text(text, chat_id=chat_id, thread_id=thread_id, skey=skey)
-            await self._send_message(chat_id, reply, thread_id=thread_id)
+                await self._send_message(chat_id, reply, thread_id=thread_id)
 
-    async def poll_once(self) -> int:
+        if background_text:
+            if self._approvals.start_chat_task(chat_id, _run_text) is None:
+                busy = "A task is already running in this chat. Send /cancel to stop it."
+                await self._send_message(chat_id, busy, thread_id=thread_id)
+            return
+        await _run_text()
+
+    async def poll_once(self, *, background_text: bool = False) -> int:
         payload: dict[str, Any] = {"timeout": self._cfg.poll_timeout_sec, "allowed_updates": ["message"]}
         if self._offset is not None:
             payload["offset"] = self._offset
@@ -345,7 +464,7 @@ class TelegramChannelBot:
                 upd = cast(dict[str, Any], item)
                 if type(upd_id := upd.get("update_id")) is int:
                     self._offset = upd_id + 1 if self._offset is None else max(self._offset, upd_id + 1)
-                await self.handle_update(upd)
+                await self.handle_update(upd, background_text=background_text)
                 count += 1
         return count
 
@@ -353,7 +472,7 @@ class TelegramChannelBot:
         await self.start()
         try:
             while stop_event is None or not stop_event.is_set():
-                tasks: set[asyncio.Task[Any]] = {poll_task := asyncio.create_task(self.poll_once())}
+                tasks: set[asyncio.Task[Any]] = {poll_task := asyncio.create_task(self.poll_once(background_text=True))}
                 if stop_event is not None:
                     tasks.add(asyncio.create_task(stop_event.wait()))
                 try:
@@ -381,9 +500,12 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     p.add_argument("--backend", default="cli-gemini", choices=tuple(sorted(_VALID_BACKENDS)))
     for flag in ("--model", "--cli-bin"):
         p.add_argument(flag, default=None)
-    for flag in ("--readonly", "--no-stop-gate"):
+    for flag in ("--readonly", "--no-stop-gate", "--enable-host-ops", "--allow-network"):
         p.add_argument(flag, action="store_true")
+    p.add_argument("--deny-path", action="append", default=[])
+    p.add_argument("--protected-unit", action="append", default=[])
     p.add_argument("--timeout", type=float, default=90.0)
+    p.add_argument("--approval-timeout", type=float, default=120.0)
     return p.parse_args(argv)
 
 
@@ -403,6 +525,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             state_dir=_require_cli_path("--state-dir", args.state_dir),
             backend=cast(BackendName, args.backend), model=args.model, cli_bin=args.cli_bin,
             readonly=bool(args.readonly), stop_gate=not bool(args.no_stop_gate), timeout_sec=float(args.timeout),
+            enable_host_ops=bool(args.enable_host_ops), allow_network=bool(args.allow_network),
+            deny_paths=tuple(args.deny_path), protected_units=tuple(args.protected_unit),
+            approval_timeout_sec=float(args.approval_timeout),
         )
 
         async def _run() -> None:

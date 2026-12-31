@@ -8,13 +8,14 @@ import hashlib
 import json
 import os
 import sys
+import time
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 from typing import Any, Literal, cast
 
 from verkt.aci.code_exec import CodeExecRunner
-from verkt.aci.primitives import AciPrimitives
+from verkt.aci.primitives import AciPrimitives, PluginInvoker
 from verkt.aci.schemas import (
     CallPluginToolArgs,
     CodeExecArgs,
@@ -32,6 +33,7 @@ from verkt.context.offload import OutputOffloader
 from verkt.context.prefix import build_frozen_prefix
 from verkt.domain.models import (
     CapabilityMatrix,
+    PolicyDecision,
     RiskTier,
     RunPhase,
     ToolIntent,
@@ -39,7 +41,7 @@ from verkt.domain.models import (
     require_pos_finite_float,
 )
 from verkt.domain.protocols import ModelBackend
-from verkt.domain.security import ExecutionGrant, norm_path
+from verkt.domain.security import ExecutionGrant, OwnerMandate, norm_path
 from verkt.kernel.engine import KernelEngine
 from verkt.kernel.ports import (
     ContextCompactionOutcome,
@@ -65,26 +67,36 @@ from verkt.storage.stores import (
     SqliteToolIntentStore,
 )
 from verkt_plugins.backend_cli import CliKind, CliSubscriptionBackend
+from verkt_plugins.host_ops import build_host_ops_plugin
 
 BackendName = Literal["openai", "anthropic", "cli-gemini", "cli-claude", "cli-codex", "cli-custom"]
 _ALLOWED_TOOLS: frozenset[str] = frozenset({"file", "shell", "search", "code_exec", "tool_search"})
 _DEFAULT_SYSTEM_PROMPT = (
-    "You are Verkt coding agent. Use minimal static ACI tools to inspect or edit the workspace accurately."
+    "You are Verkt, a sovereign coding and host operations agent. Reply in the user's language. "
+    "Use minimal static ACI tools (file, shell, search, code_exec) to inspect or edit the workspace accurately, "
+    "and use tool_search and call_plugin_tool when external or host plugins are available."
 )
 
 
 class _RunnerToolAdapter:
     """Wires AciPrimitives + CodeExecRunner to ToolExecutionPort without blocking event loop."""
 
-    def __init__(self, primitives: AciPrimitives, code_exec: CodeExecRunner) -> None:
+    def __init__(
+        self,
+        primitives: AciPrimitives,
+        code_exec: CodeExecRunner,
+        *,
+        plugin_catalog: Sequence[dict[str, Any]] = (),
+    ) -> None:
         self._primitives = primitives
         self._code_exec = code_exec
+        self._plugin_catalog = tuple(plugin_catalog)
 
     def repair_args(self, raw: str) -> dict[str, Any]:
         return repair_tool_args(raw)
 
     def classify(self, tool_name: str, args: dict[str, Any], workspace_root: str) -> tuple[RiskTier, tuple[str, ...]]:
-        return classify_tool_call(tool_name, args, workspace_root)
+        return classify_tool_call(tool_name, args, workspace_root, plugin_catalog=self._plugin_catalog)
 
     async def execute(
         self,
@@ -131,9 +143,20 @@ class _RunnerToolAdapter:
 class _RunnerContextAdapter:
     """Wires FrozenPrefix + ContextBuilder + OutputOffloader + DoomLoopBreaker to ContextPort."""
 
-    def __init__(self, artifact_store: SqliteArtifactStore, max_context_tokens: int = 128_000) -> None:
+    def __init__(
+        self,
+        artifact_store: SqliteArtifactStore,
+        max_context_tokens: int = 128_000,
+        *,
+        system_prompt: str | None = None,
+    ) -> None:
         self._tools = core_tool_schemas()
-        self._prefix = build_frozen_prefix(core_instructions=_DEFAULT_SYSTEM_PROMPT, tools=self._tools)
+        instructions = (
+            system_prompt.strip()
+            if (isinstance(system_prompt, str) and system_prompt.strip())
+            else _DEFAULT_SYSTEM_PROMPT
+        )
+        self._prefix = build_frozen_prefix(core_instructions=instructions, tools=self._tools)
         self._builder = ContextBuilder(max_context_tokens=max_context_tokens)
         self._offloader = OutputOffloader(artifact_store, redactor=clean_cut_redact)
         self._doom = DoomLoopBreaker(window_size=16, repeat_limit=3, readonly_repeat_limit=4)
@@ -234,6 +257,29 @@ def _build_backend(
     raise VerktError(f"Unsupported backend: {backend!r}")
 
 
+def _build_mandate_provider(
+    owner_secret: bytes,
+    mandate_approver: Callable[[ToolIntent, PolicyDecision], Awaitable[str | None]] | None,
+) -> Callable[[ToolIntent, PolicyDecision], Awaitable[OwnerMandate | None]] | None:
+    if mandate_approver is None:
+        return None
+
+    async def _sign_mandate(intent: ToolIntent, decision: PolicyDecision) -> OwnerMandate | None:
+        issued_by = await mandate_approver(intent, decision)
+        if not isinstance(issued_by, str) or not issued_by.strip():
+            return None
+        return OwnerMandate.sign(
+            owner_secret,
+            run_id=intent.run_id,
+            action_hash=intent.action_hash,
+            nonce=uuid.uuid4().hex,
+            issued_by=issued_by.strip(),
+            expires_at_ms=int(time.time() * 1000) + 60_000,
+        )
+
+    return _sign_mandate
+
+
 async def run_agent_task(
     *,
     workspace: str | Path,
@@ -246,6 +292,13 @@ async def run_agent_task(
     stop_gate: bool | None = None,
     timeout_sec: float = 120.0,
     max_context_tokens: int = 128_000,
+    allow_network: bool = False,
+    enable_host_ops: bool = False,
+    host_deny_paths: Sequence[str] = (),
+    protected_units: Sequence[str] = (),
+    mandate_approver: Callable[[ToolIntent, PolicyDecision], Awaitable[str | None]] | None = None,
+    system_prompt: str | None = None,
+    cancel_event: asyncio.Event | None = None,
 ) -> dict[str, Any]:
     """Assemble full KernelEngine + OS sandbox + SQLite WAL and run a single task."""
     require_pos_finite_float("timeout_sec", timeout_sec)
@@ -266,10 +319,24 @@ async def run_agent_task(
     use_stop_gate = (ws / ".git").exists() if stop_gate is None else stop_gate
     gate = AstStopGate() if use_stop_gate else None
 
+    plugin_catalog: list[dict[str, Any]] = []
+    plugin_invoker: PluginInvoker | None = None
+    if enable_host_ops:
+        effective_deny = (*host_deny_paths, str(st_dir))
+        plugin_catalog, plugin_invoker = build_host_ops_plugin(
+            readonly=readonly,
+            allow_network=allow_network,
+            deny_paths=effective_deny,
+            protected_units=protected_units,
+        )
+
+    mandate_provider = _build_mandate_provider(owner_secret, mandate_approver)
+
     db = SqliteEngine(st_dir / "verkt.db")
     try:
         await db.migrate()
         sessions = SqliteRunStore(db)
+        primitives = AciPrimitives(sandbox, plugin_catalog=plugin_catalog, plugin_invoker=plugin_invoker)
         deps = KernelDeps(
             model=model_backend,
             pep=CorePolicyEnforcementPoint(owner_secret),
@@ -279,19 +346,26 @@ async def run_agent_task(
             ledger=SqliteCostLedger(db),
             audit=SqliteSecurityAuditStore(db),
             sessions=sessions,
-            tools=_RunnerToolAdapter(AciPrimitives(sandbox), CodeExecRunner(sandbox)),
-            context=_RunnerContextAdapter(SqliteArtifactStore(db, st_dir / "blobs"), max_context_tokens),
+            tools=_RunnerToolAdapter(primitives, CodeExecRunner(sandbox), plugin_catalog=plugin_catalog),
+            context=_RunnerContextAdapter(
+                SqliteArtifactStore(db, st_dir / "blobs"),
+                max_context_tokens,
+                system_prompt=system_prompt,
+            ),
             stop_gate=gate,
             ingress_sanitizer=sanitize_untrusted_input,
+            mandate_provider=mandate_provider,
             workspace_hasher=_workspace_hash,
         )
         run_id = str(uuid.uuid4())
+        allowed_tools = _ALLOWED_TOOLS | frozenset({"call_plugin_tool"}) if enable_host_ops else _ALLOWED_TOOLS
         grant = ExecutionGrant(
             grant_id=f"run-{run_id[:8]}",
             workspace_root=str(ws),
             ro_paths=(str(ws),),
             rw_paths=() if readonly else (str(ws),),
-            allowed_tools=_ALLOWED_TOOLS,
+            allowed_tools=allowed_tools,
+            allow_network=allow_network,
             require_verified_sandbox=True,
         )
         req = RunRequest(
@@ -302,7 +376,7 @@ async def run_agent_task(
             run_id=run_id,
             worktree_path=str(ws) if gate is not None else None,
         )
-        result = await KernelEngine(deps).run(req)
+        result = await KernelEngine(deps).run(req, cancel_event=cancel_event)
         budget = await sessions.get_run_budget(result.run_id)
         return {
             "status": result.phase.value,
@@ -332,6 +406,8 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     p.add_argument("--model", default=None, help="Model ID override.")
     p.add_argument("--cli-bin", default=None, help="Explicit CLI executable path for cli-* backends.")
     p.add_argument("--readonly", action="store_true", help="Restrict workspace grant to read-only.")
+    p.add_argument("--allow-network", action="store_true", help="Allow network access (default False).")
+    p.add_argument("--enable-host-ops", action="store_true", help="Enable Sovereign Host Ops plugin (default False).")
     p.add_argument("--stop-gate", action="store_true", default=None, help="Force AST stop-gate verification.")
     p.add_argument("--timeout", type=float, default=120.0, help="Backend request timeout in seconds.")
     p.add_argument("prompt", help="Task prompt for the agent.")
@@ -352,6 +428,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 readonly=bool(args.readonly),
                 stop_gate=args.stop_gate,
                 timeout_sec=float(args.timeout),
+                allow_network=bool(args.allow_network),
+                enable_host_ops=bool(args.enable_host_ops),
             ),
         )
     except Exception as exc:
