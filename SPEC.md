@@ -2,8 +2,8 @@
 
 > **Статус:** Architecture RFC / Pre-Code SSOT (Класс L, First-Principles, Rev 1.1 после Pre-Code Architect Review)
 > **Лицензия:** MIT · **Стек:** Python 3.12+ (`asyncio`, `sqlite3` WAL/FTS5, `pydantic v2` на wire-границах, `httpx` SSE)
-> **Доказательная база:** [MASTER_RESEARCH_REPORT.md](file:///srv/projects/_personal/nextgen-harness/MASTER_RESEARCH_REPORT.md) (`E1-sys/sim/prop`, `E2`, `E3`)
-> **Исполняемые артефакты спецификации:** [docs/schema.sql](file:///srv/projects/_personal/verkt/docs/schema.sql) · [docs/contracts.py](file:///srv/projects/_personal/verkt/docs/contracts.py) · [arch-checklist.json](file:///srv/projects/_personal/verkt/arch-checklist.json)
+> **Доказательная база:** `MASTER_RESEARCH_REPORT.md` (`E1-sys/sim/prop`, `E2`, `E3`)
+> **Исполняемые артефакты спецификации:** [docs/schema.sql](docs/schema.sql) · [docs/contracts.py](docs/contracts.py) · [arch-checklist.json](arch-checklist.json)
 
 ---
 

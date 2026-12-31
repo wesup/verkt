@@ -214,3 +214,38 @@ def test_cli_fail_closed_invalid_args(tmp_path: Path) -> None:
     # `verkt memory` without subcommand -> clean exit 2, no AttributeError
     r6 = _run_cli("memory")
     assert r6.returncode == 2 and r6.stderr.strip() and "AttributeError" not in r6.stderr
+
+
+def test_cli_gate_live(tmp_path: Path) -> None:
+    repo = tmp_path / "wt"
+    repo.mkdir()
+    git_env = {**os.environ, "GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "t@example.com",
+               "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "t@example.com"}
+
+    def _git(*args: str) -> None:
+        r = subprocess.run(["git", *args], cwd=str(repo), env=git_env, capture_output=True, text=True, timeout=10.0)
+        assert r.returncode == 0, r.stderr
+
+    _git("init")
+    (repo / "app.py").write_text("def add(a: int, b: int) -> int:\n    return a + b\n", encoding="utf-8")
+    _git("add", "app.py")
+    _git("commit", "-m", "init")
+
+    # 1. Clean edit -> rc 0, passed=True, no violations
+    (repo / "app.py").write_text("def add(a: int, b: int) -> int:\n    return a + b + 0\n", encoding="utf-8")
+    r_ok = _run_cli("gate", "--worktree", str(repo), "--base", "HEAD")
+    assert r_ok.returncode == 0, r_ok.stderr
+    data_ok = json.loads(r_ok.stdout)
+    assert data_ok == {"passed": True, "violations": []}
+
+    # 2. Adversarial `assert True` -> rc 1, passed=False, violation reported
+    (repo / "test_bad.py").write_text("def test_noop():\n    assert True\n", encoding="utf-8")
+    r_bad = _run_cli("gate", "--worktree", str(repo), "--base", "HEAD")
+    assert r_bad.returncode == 1, r_bad.stdout
+    data_bad = json.loads(r_bad.stdout)
+    assert data_bad["passed"] is False
+    assert any("assert True" in v for v in data_bad["violations"])
+
+    # 3. Non-existent worktree -> fail-closed rc != 0
+    r_missing = _run_cli("gate", "--worktree", str(tmp_path / "does-not-exist"))
+    assert r_missing.returncode != 0 and r_missing.stderr.strip()

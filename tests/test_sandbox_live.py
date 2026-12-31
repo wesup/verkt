@@ -61,7 +61,7 @@ def test_live_bwrap_kernel_isolation(tmp_path: Path, monkeypatch: pytest.MonkeyP
 import os, socket, pathlib
 assert os.listdir('/root') == [], 'root leak'
 assert os.listdir('/home') == [], 'home leak'
-assert not os.path.exists('/srv/projects/_personal'), 'host /srv visible!'
+assert not os.path.exists({str(Path(__file__).resolve())!r}), 'host repo visible!'
 assert not os.path.exists({str(host_tmp_sentinel)!r}), 'host /tmp visible!'
 assert 'VERKT_TEST_SECRET' not in os.environ, 'env secret leaked!'
 pids = [p for p in os.listdir('/proc') if p.isdigit()]
