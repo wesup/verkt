@@ -1,0 +1,425 @@
+"""Out-of-process Telegram Bot channel for Verkt (long-polling, strict allowlist, SQLite WAL)."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import contextlib
+import os
+import signal
+import sys
+import time
+import urllib.parse
+import uuid
+from collections import OrderedDict
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, cast
+
+import httpx
+
+from verkt.aci.stop_gate import AstStopGate
+from verkt.domain import models as dm
+from verkt.domain.security import norm_path
+from verkt.memory.dream import DreamConsolidator
+from verkt.memory.store import BitemporalMemoryStore
+from verkt.storage.engine import SqliteEngine
+from verkt.storage.stores import SqliteSecurityAuditStore
+from verkt_plugins.runner import BackendName, run_agent_task
+
+_NAMESPACE = "telegram"
+_VALID_BACKENDS = frozenset({"openai", "anthropic", "cli-gemini", "cli-claude", "cli-codex", "cli-custom"})
+_MAX_CHUNK_LEN, _MAX_HISTORY, _PROMPT_HISTORY, _TURN_CLIP, _MAX_SESSIONS = 3900, 20, 4, 800, 256
+SessionKey = tuple[int, int | None]
+
+
+def _now_ms() -> int:
+    return max(1, int(time.time() * 1000))
+
+
+def _redact_token(text: str, token: str) -> str:
+    if not token:
+        return text
+    out = text.replace(token, "[REDACTED]")
+    quoted = urllib.parse.quote(token, safe="")
+    return out.replace(quoted, "[REDACTED]") if quoted and quoted != token else out
+
+
+def _split_chunks(text: str, max_len: int = _MAX_CHUNK_LEN) -> list[str]:
+    dm.require_pos_int("max_len", max_len)
+    if len(text) <= max_len:
+        return [text]
+    chunks: list[str] = []
+    rem = text
+    while len(rem) > max_len:
+        cut = rem.rfind("\n", 0, max_len + 1)
+        cut = cut if cut > 0 else max_len
+        chunks.append(rem[:cut])
+        rem = rem[cut:].lstrip("\n") if cut < len(rem) and rem[cut] == "\n" else rem[cut:]
+    return [*chunks, rem] if rem else chunks
+
+
+def _parse_allowed_user_ids(raw: str) -> frozenset[int]:
+    if not raw or not raw.strip():
+        raise ValueError("VERKT_TG_ALLOWED_USER_IDS must be a non-empty comma-separated list of positive ints")
+    ids: set[int] = set()
+    for part in raw.split(","):
+        tok = part.strip()
+        if not tok or not tok.isascii() or not tok.isdigit() or int(tok) <= 0:
+            raise ValueError(f"Invalid positive user ID in VERKT_TG_ALLOWED_USER_IDS: {part!r}")
+        ids.add(int(tok))
+    return frozenset(ids)
+
+
+@dataclass(frozen=True, slots=True)
+class TelegramConfig:
+    bot_token: str = field(repr=False)
+    allowed_user_ids: frozenset[int]
+    workspace: Path
+    state_dir: Path
+    backend: BackendName = "cli-gemini"
+    model: str | None = None
+    cli_bin: str | None = None
+    readonly: bool = False
+    stop_gate: bool = True
+    timeout_sec: float = 90.0
+    api_base: str = "https://api.telegram.org"
+    poll_timeout_sec: int = 25
+
+    def __post_init__(self) -> None:
+        tok, base = cast(object, self.bot_token), cast(object, self.api_base)
+        if not isinstance(tok, str) or not tok or any(c.isspace() for c in tok) or "\x00" in tok:
+            raise ValueError("bot_token must be a non-empty string without whitespace or NUL")
+        if not isinstance(cast(object, self.allowed_user_ids), frozenset) or not self.allowed_user_ids:
+            raise ValueError("allowed_user_ids must be a non-empty frozenset of positive ints")
+        if any(type(uid) is not int or uid <= 0 for uid in self.allowed_user_ids):
+            raise ValueError("allowed_user_ids must contain only positive ints")
+        for pname, raw_p in (("workspace", cast(object, self.workspace)), ("state_dir", cast(object, self.state_dir))):
+            if not isinstance(raw_p, (Path, str)):
+                raise ValueError(f"{pname} must be a Path")
+            if isinstance(raw_p, str) and (not raw_p.strip() or "\x00" in raw_p):
+                raise ValueError(f"{pname} must be a non-empty Path")
+        ws, st = norm_path(str(self.workspace)), norm_path(str(self.state_dir))
+        if not ws.is_dir() or st.is_relative_to(ws):
+            raise ValueError(f"Invalid workspace/state_dir: ws={ws}, state_dir={st} (must exist & stay outside ws)")
+        if not isinstance(cast(object, self.backend), str) or self.backend not in _VALID_BACKENDS:
+            raise ValueError(f"Unsupported backend: {self.backend!r}")
+        if type(self.readonly) is not bool or type(self.stop_gate) is not bool:
+            raise ValueError("readonly and stop_gate must be booleans")
+        dm.require_pos_finite_float("timeout_sec", self.timeout_sec)
+        dm.require_pos_int("poll_timeout_sec", self.poll_timeout_sec)
+        if not isinstance(base, str) or not base.strip().startswith(("http://", "https://")):
+            raise ValueError(f"api_base must be an http(s) URL, got {self.api_base!r}")
+        for k, v in (("workspace", ws), ("state_dir", st), ("api_base", base.strip().rstrip("/"))):
+            object.__setattr__(self, k, v)
+
+
+class TelegramChannelBot:
+    """Out-of-process Telegram Bot driving Verkt KernelEngine, Memory, Dream, and Stop-Gate."""
+
+    def __init__(self, cfg: TelegramConfig) -> None:
+        self._cfg = cfg
+        cfg.state_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(cfg.state_dir, 0o700)
+        self._db = SqliteEngine(cfg.state_dir / "verkt.db")
+        self._memory, self._dream = BitemporalMemoryStore(self._db), DreamConsolidator(self._db)
+        self._audit, self._gate = SqliteSecurityAuditStore(self._db), AstStopGate()
+        self._client: httpx.AsyncClient | None = None
+        self._locks: OrderedDict[int, asyncio.Lock] = OrderedDict()
+        self._history: OrderedDict[SessionKey, list[tuple[str, str]]] = OrderedDict()
+        self._ro_override: OrderedDict[SessionKey, bool] = OrderedDict()
+        self._offset: int | None = None
+        self._started, self._closed = False, False
+
+    async def start(self) -> None:
+        if not self._started:
+            await self._db.migrate()
+            t = httpx.Timeout(float(self._cfg.poll_timeout_sec) + 15.0, connect=10.0)
+            self._client, self._started, self._closed = httpx.AsyncClient(timeout=t), True, False
+
+    async def close(self) -> None:
+        if self._closed:
+            return
+        self._closed, self._started, client, self._client = True, False, self._client, None
+        try:
+            if client is not None:
+                await client.aclose()
+        finally:
+            await self._db.close()
+
+    async def __aenter__(self) -> TelegramChannelBot:
+        await self.start()
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        await self.close()
+
+    def _is_readonly(self, skey: SessionKey) -> bool:
+        if skey in self._ro_override:
+            self._ro_override.move_to_end(skey)
+            return self._ro_override[skey]
+        return self._cfg.readonly
+
+    def _get_lock(self, chat_id: int) -> asyncio.Lock:
+        lock = self._locks.setdefault(chat_id, asyncio.Lock())
+        self._locks.move_to_end(chat_id)
+        while len(self._locks) > _MAX_SESSIONS:
+            evict_k = next((k for k, lk in self._locks.items() if k != chat_id and not lk.locked()), None)
+            if evict_k is None:
+                break
+            del self._locks[evict_k]
+        return lock
+
+    def _record_history(self, skey: SessionKey, user_text: str, reply_text: str) -> None:
+        hist = self._history.setdefault(skey, [])
+        self._history.move_to_end(skey)
+        hist.append((user_text[:_TURN_CLIP], reply_text[:_TURN_CLIP]))
+        del hist[:-_MAX_HISTORY]
+        while len(self._history) > _MAX_SESSIONS:
+            self._history.popitem(last=False)
+
+    def _log_err(self, label: str, exc: BaseException) -> None:
+        sys.stderr.write(f"[verkt-telegram] {label}: {_redact_token(str(exc), self._cfg.bot_token)}\n")
+
+    async def _api(self, method: str, payload: dict[str, Any], *, timeout: float | None = None) -> Any:
+        if not self._started or self._client is None:
+            await self.start()
+        assert self._client is not None
+        url = f"{self._cfg.api_base}/bot{self._cfg.bot_token}/{method}"
+        try:
+            resp = await self._client.post(url, json=payload, timeout=timeout)
+            resp.raise_for_status()
+            body = cast(dict[str, Any], resp.json())
+        except Exception as exc:
+            raise RuntimeError(_redact_token(f"Telegram API {method} error: {exc}", self._cfg.bot_token)) from None
+        if not isinstance(cast(object, body), dict) or not body.get("ok"):
+            desc = _redact_token(str(body.get("description", "unknown error")), self._cfg.bot_token)
+            raise RuntimeError(f"Telegram API {method} rejected: {desc}")
+        return body.get("result")
+
+    async def _send_message(self, chat_id: int, text: str, *, thread_id: int | None = None) -> None:
+        safe = _redact_token(text, self._cfg.bot_token) or "(empty response)"
+        base: dict[str, Any] = {"chat_id": chat_id, **({"message_thread_id": thread_id} if thread_id else {})}
+        for chunk in _split_chunks(safe, _MAX_CHUNK_LEN):
+            await self._api("sendMessage", {**base, "text": chunk}, timeout=30.0)
+
+    async def _send_typing(self, chat_id: int, *, thread_id: int | None = None) -> None:
+        extra: dict[str, Any] = {"message_thread_id": thread_id} if thread_id else {}
+        try:
+            await self._api("sendChatAction", {"chat_id": chat_id, "action": "typing", **extra}, timeout=10.0)
+        except Exception as exc:
+            self._log_err("typing failed", exc)
+
+    async def _handle_command(self, cmd: str, arg: str, *, uid: int, chat_id: int, skey: SessionKey) -> str:
+        ro = self._is_readonly(skey)
+        if cmd in ("/start", "/help"):
+            return (
+                f"Verkt Telegram Channel ({'RO' if ro else 'RW'} · {self._cfg.backend})\n"
+                "Commands: /status, /remember <key> = <value>, /memory [query], "
+                "/dream, /rollback <dream_id>, /gate, /ro, /rw, /reset"
+            )
+        if cmd == "/status":
+            facts = await self._memory.recall(dm.MemoryQuery(namespace=_NAMESPACE, query_text="", limit=1000))
+            return (
+                f"workspace: {self._cfg.workspace}\nbackend: {self._cfg.backend}\nmode: {'RO' if ro else 'RW'}\n"
+                f"trusted_facts: {len(facts)}\nhistory_pairs: {len(self._history.get(skey, []))}"
+            )
+        if cmd == "/remember":
+            key, sep, val = arg.partition("=")
+            key, val = key.strip(), val.strip()
+            if not sep or not key or not val:
+                return "Usage: /remember <key> = <value>"
+            now = _now_ms()
+            await self._memory.upsert(dm.MemoryFact(
+                fact_id=uuid.uuid4().hex, namespace=_NAMESPACE, entity_key=key, value_text=val,
+                source_kind="user_explicit", provenance_ref=f"tg:{uid}:{chat_id}",
+                trust_level=dm.TrustLevel.TRUSTED, valid_from_ms=now, tx_from_ms=now,
+            ))
+            return f"Remembered (TRUSTED): {key} = {val}"
+        if cmd == "/memory":
+            q = dm.MemoryQuery(namespace=_NAMESPACE, query_text=arg.strip(), include_quarantined=False, limit=8)
+            facts = await self._memory.recall(q)
+            return "\n".join(f"- {f.entity_key} = {f.value_text}" for f in facts) if facts else "No TRUSTED memories."
+        if cmd == "/dream":
+            res = await self._dream.consolidate(namespace=_NAMESPACE, now_ms=_now_ms())
+            h = f"{res.state_hash_before[:12]} -> {res.state_hash_after[:12]}"
+            return f"Dream consolidated: {res.consolidated_count} duplicate(s)\ndream_id: {res.dream_id}\nhash: {h}"
+        if cmd == "/rollback":
+            if not (dream_id := arg.strip()):
+                return "Usage: /rollback <dream_id>"
+            try:
+                await self._dream.rollback(dream_id, now_ms=_now_ms())
+            except (dm.VerktError, ValueError) as exc:
+                return f"Rollback failed: {exc}"
+            return f"Rolled back dream_id: {dream_id}"
+        if cmd == "/gate":
+            ok, violations = await asyncio.to_thread(self._gate.verify_worktree, str(self._cfg.workspace))
+            if ok:
+                return "Stop-Gate: PASS (0 violations)"
+            return f"Stop-Gate: FAIL ({len(violations)} violation(s))\n" + "\n".join(f"- {v}" for v in violations[:20])
+        if cmd in ("/ro", "/rw"):
+            self._ro_override[skey] = cmd == "/ro"
+            self._ro_override.move_to_end(skey)
+            while len(self._ro_override) > _MAX_SESSIONS:
+                self._ro_override.popitem(last=False)
+            return f"Session mode set to {'RO (read-only)' if cmd == '/ro' else 'RW (read-write)'}."
+        if cmd == "/reset":
+            self._history.pop(skey, None)
+            return "Session dialogue history cleared (SQLite memory preserved)."
+        return f"Unknown command: {cmd}. Send /help for available commands."
+
+    async def _handle_text(self, text: str, *, chat_id: int, thread_id: int | None, skey: SessionKey) -> str:
+        await self._send_typing(chat_id, thread_id=thread_id)
+        q = dm.MemoryQuery(namespace=_NAMESPACE, query_text=text, include_quarantined=False, limit=5)
+        facts = await self._memory.recall(q)
+        sections: list[str] = []
+        if facts:
+            sections.append("[Trusted Memory]\n" + "\n".join(f"- {f.entity_key}: {f.value_text}" for f in facts))
+        if skey in self._history:
+            self._history.move_to_end(skey)
+        if recent := self._history.get(skey, [])[-_PROMPT_HISTORY:]:
+            hist_s = "\n\n".join(f"User: {u[:_TURN_CLIP]}\nAssistant: {a[:_TURN_CLIP]}" for u, a in recent)
+            sections.append(f"[Recent Dialogue]\n{hist_s}")
+        sections.append(f"[User Message]\n{text}")
+        ro, t0 = self._is_readonly(skey), time.monotonic()
+        try:
+            res = await run_agent_task(
+                prompt="\n\n".join(sections), workspace=self._cfg.workspace, state_dir=self._cfg.state_dir,
+                backend=self._cfg.backend, model=self._cfg.model, cli_bin=self._cfg.cli_bin,
+                readonly=ro, stop_gate=self._cfg.stop_gate, timeout_sec=self._cfg.timeout_sec,
+            )
+        except Exception as exc:
+            return f"Agent run failed ({type(exc).__name__}): {_redact_token(str(exc), self._cfg.bot_token)}"
+        elapsed = max(0.0, time.monotonic() - t0)
+        body = str(res.get("final_text") or "").strip()
+        if not body and res.get("error_detail"):
+            body = f"Error ({res.get('error_code', 'FAILED')}): {res['error_detail']}"
+        body = _redact_token(body or "(empty response)", self._cfg.bot_token)
+        self._record_history(skey, text, body)
+        tok = raw_tok if type(raw_tok := res.get("total_tokens", 0)) is int else 0
+        gate_ch = "✓" if bool(res.get("stop_gate_passed", False)) else "✗"
+        return f"{body}\n\n⚡ Verkt · {elapsed:.1f}s · {tok} tok · bwrap {'RO' if ro else 'RW'} · gate {gate_ch}"
+
+    async def handle_update(self, update: dict[str, Any]) -> None:
+        if not self._started:
+            await self.start()
+        if not isinstance(cast(object, update), dict) or not isinstance(msg_obj := update.get("message"), dict):
+            return
+        msg = cast(dict[str, Any], msg_obj)
+        chat_id = cast(dict[str, Any], c).get("id") if isinstance(c := msg.get("chat"), dict) else None
+        if type(chat_id) is not int:
+            return
+        uid: object = cast(dict[str, Any], s).get("id") if isinstance(s := msg.get("from"), dict) else None
+        if type(uid) is not int or uid not in self._cfg.allowed_user_ids:
+            safe_uid: Any = uid if (uid is None or isinstance(uid, (int, str, bool))) else str(uid)
+            await self._audit.log_event(
+                "PLUGIN_REJECTED", {"source": "channel_telegram", "rejected_user_id": safe_uid}, now_ms=_now_ms(),
+            )
+            return
+        if not isinstance(raw_text := msg.get("text"), str) or not (text := raw_text.strip()):
+            return
+        raw_tid = msg.get("message_thread_id")
+        thread_id = raw_tid if (type(raw_tid) is int and raw_tid > 0) else None
+        skey: SessionKey = (chat_id, thread_id)
+        async with self._get_lock(chat_id):
+            if text.startswith("/"):
+                head, _, tail = text.partition(" ")
+                reply = await self._handle_command(
+                    head.split("@", 1)[0].lower(), tail, uid=uid, chat_id=chat_id, skey=skey,
+                )
+            else:
+                reply = await self._handle_text(text, chat_id=chat_id, thread_id=thread_id, skey=skey)
+            await self._send_message(chat_id, reply, thread_id=thread_id)
+
+    async def poll_once(self) -> int:
+        payload: dict[str, Any] = {"timeout": self._cfg.poll_timeout_sec, "allowed_updates": ["message"]}
+        if self._offset is not None:
+            payload["offset"] = self._offset
+        result = await self._api("getUpdates", payload)
+        if not isinstance(result, list):
+            return 0
+        count = 0
+        for item in cast(list[object], result):
+            if isinstance(item, dict):
+                upd = cast(dict[str, Any], item)
+                if type(upd_id := upd.get("update_id")) is int:
+                    self._offset = upd_id + 1 if self._offset is None else max(self._offset, upd_id + 1)
+                await self.handle_update(upd)
+                count += 1
+        return count
+
+    async def run_forever(self, stop_event: asyncio.Event | None = None) -> None:
+        await self.start()
+        try:
+            while stop_event is None or not stop_event.is_set():
+                tasks: set[asyncio.Task[Any]] = {poll_task := asyncio.create_task(self.poll_once())}
+                if stop_event is not None:
+                    tasks.add(asyncio.create_task(stop_event.wait()))
+                try:
+                    done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                    if poll_task in done and (exc := poll_task.exception()) is not None:
+                        raise exc
+                except Exception as exc:
+                    self._log_err("poll error", exc)
+                    with contextlib.suppress(TimeoutError):
+                        await (asyncio.sleep(2.0) if stop_event is None else asyncio.wait_for(stop_event.wait(), 2.0))
+                finally:
+                    for t in tasks:
+                        if not t.done():
+                            t.cancel()
+                            with contextlib.suppress(asyncio.CancelledError, Exception):
+                                await t
+        finally:
+            await self.close()
+
+
+def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(prog="verkt-telegram", description="Run Verkt out-of-process Telegram channel.")
+    for flag in ("--workspace", "--state-dir"):
+        p.add_argument(flag, required=True)
+    p.add_argument("--backend", default="cli-gemini", choices=tuple(sorted(_VALID_BACKENDS)))
+    for flag in ("--model", "--cli-bin"):
+        p.add_argument(flag, default=None)
+    for flag in ("--readonly", "--no-stop-gate"):
+        p.add_argument(flag, action="store_true")
+    p.add_argument("--timeout", type=float, default=90.0)
+    return p.parse_args(argv)
+
+
+def _require_cli_path(flag: str, raw: object) -> Path:
+    if not isinstance(raw, str) or not raw.strip() or "\x00" in raw:
+        raise ValueError(f"{flag} must be a non-empty path")
+    return Path(raw)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = _parse_args(argv)
+    token, raw_ids = os.environ.get("VERKT_TG_BOT_TOKEN", ""), os.environ.get("VERKT_TG_ALLOWED_USER_IDS", "")
+    try:
+        cfg = TelegramConfig(
+            bot_token=token, allowed_user_ids=_parse_allowed_user_ids(raw_ids),
+            workspace=_require_cli_path("--workspace", args.workspace),
+            state_dir=_require_cli_path("--state-dir", args.state_dir),
+            backend=cast(BackendName, args.backend), model=args.model, cli_bin=args.cli_bin,
+            readonly=bool(args.readonly), stop_gate=not bool(args.no_stop_gate), timeout_sec=float(args.timeout),
+        )
+
+        async def _run() -> None:
+            stop_ev, loop = asyncio.Event(), asyncio.get_running_loop()
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                with contextlib.suppress(NotImplementedError):
+                    loop.add_signal_handler(sig, stop_ev.set)
+            await TelegramChannelBot(cfg).run_forever(stop_event=stop_ev)
+
+        asyncio.run(_run())
+    except KeyboardInterrupt:
+        return 0
+    except Exception as exc:
+        sys.stderr.write(f"verkt-telegram error: {_redact_token(str(exc), token)}\n")
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

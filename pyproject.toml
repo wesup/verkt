@@ -33,6 +33,7 @@ Issues = "https://github.com/wesup/verkt/issues"
 verkt = "verkt.cli:main"
 verkt-run = "verkt_plugins.runner:main"
 verkt-mcp = "verkt_plugins.mcp_server:main"
+verkt-telegram = "verkt_plugins.channel_telegram:main"
 
 [project.optional-dependencies]
 dev = [
