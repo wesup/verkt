@@ -1,0 +1,48 @@
+{
+  "project": "verkt",
+  "phase": "clean-slate-architecture",
+  "items": [
+    {
+      "id": "A1",
+      "title": "Select unique product name checked against PyPI and GitHub AI ecosystem",
+      "status": "done",
+      "evidence": "Verkt (pypi=404, 0 AI/agent harness collisions on GitHub)"
+    },
+    {
+      "id": "A2",
+      "title": "Resolve clean-slate boundary vs legacy quick prototypes (harnessproof/nightmem/ctxflame/nocheat)",
+      "status": "done",
+      "evidence": "SPEC.md Section 1: 0 runtime imports of legacy prototypes; harnessproof kept external as Arena 3 red-team suite"
+    },
+    {
+      "id": "A3",
+      "title": "Write executable SQLite WAL + FTS5 bitemporal & crash-safe DDL (docs/schema.sql) and validate on live sqlite3",
+      "status": "done",
+      "evidence": "Rev 1.1 docs/schema.sql verified live on sqlite3 3.46.1 (triggers, FTS5, bitemporal R0->R1+R2, partial unique index, fencing leases, INTEGER *_ms)"
+    },
+    {
+      "id": "A4",
+      "title": "Write pure stdlib domain contracts & Protocols (docs/contracts.py) and validate invariants",
+      "status": "done",
+      "evidence": "Rev 1.1 docs/contracts.py verified live on Python 3.14 (delimiter-safe HMAC + 300s cap, realpath grant attenuation + NaN/bool guard, 12 Protocols, BoundaryFacts)"
+    },
+    {
+      "id": "A5",
+      "title": "Write complete clean-slate SPEC.md covering all 6 axes, state machines, security matrix, RPC protocol, and module boundaries",
+      "status": "done",
+      "evidence": "verkt/SPEC.md Rev 1.1 created with exact LOC budget (4500 total / 1950 hot-path) and P2 seams closed"
+    },
+    {
+      "id": "A6",
+      "title": "Run independent pre-code architect review (neon-worker --role architect) and address all blocking findings to APPROVE",
+      "status": "done",
+      "evidence": "Pass 1 REVISE (8 P0 + 6 P1 + 4 P2) -> all closed in Rev 1.1 -> Pass 2 VERDICT: APPROVE (0 P0/P1 remaining, 3 P2 polish items closed)"
+    },
+    {
+      "id": "A7",
+      "title": "Get Gleb's approval on Verkt architecture and Wave 1 kickoff",
+      "status": "done",
+      "evidence": "Gleb approved Verkt SPEC.md (Rev 1.1) and Wave 1 kickoff on 2026-12-31"
+    }
+  ]
+}

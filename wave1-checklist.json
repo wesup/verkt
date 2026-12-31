@@ -1,0 +1,48 @@
+{
+  "project": "verkt",
+  "wave": "Wave 1 — Foundation & Security",
+  "items": [
+    {
+      "id": "W1.1",
+      "title": "Clean MIT repo scaffold + pyproject.toml + uv venv + tests/arch_check.py CI gate",
+      "status": "done",
+      "evidence": "git init main, uv venv (.venv), tests/arch_check.py resolves relative imports + bans dynamic imports/eval/exec"
+    },
+    {
+      "id": "W1.2",
+      "title": "Implement src/verkt/domain/ (pure stdlib: models, security, protocols <= 550 LOC, <= 400/file)",
+      "status": "done",
+      "evidence": "517 LOC, 0 external deps, pyright --strict 0 errors"
+    },
+    {
+      "id": "W1.3",
+      "title": "Implement src/verkt/storage/ (serialized async SQLite WAL, schema migrations, 6 stores <= 300 LOC)",
+      "status": "done",
+      "evidence": "SqliteEngine + 6 stores with fencing, TOCTOU-free nonce check, 0600 blobs, hierarchical root_run_id budget"
+    },
+    {
+      "id": "W1.4",
+      "title": "Implement src/verkt/security/ (PEP, linear-time ReDoS-free sanitizer, core-only OwnerMandate <= 450 LOC)",
+      "status": "done",
+      "evidence": "Strict allowlist PEP on tainted RW, O(n) PEM & KV redaction (<50ms on 48KB), bounded MandateIssuer"
+    },
+    {
+      "id": "W1.5",
+      "title": "Implement src/verkt/sandbox/ (real Linux bwrap allowlist + macOS seatbelt + deadlock-free stdio <= 400 LOC)",
+      "status": "done",
+      "evidence": "Live Linux bwrap + non-blocking stdin/stdout/stderr (128KB verified) + strict rlimits + real seatbelt probe"
+    },
+    {
+      "id": "W1.6",
+      "title": "Unit & live integration tests (SQLite WAL, adversarial PEP, ReDoS, live bwrap isolation)",
+      "status": "done",
+      "evidence": "pytest 11 passed (zero mocks at boundaries)"
+    },
+    {
+      "id": "W1.7",
+      "title": "Independent reviewer Pass 2 APPROVE + initial Wave 1 git commit",
+      "status": "done",
+      "evidence": "All Pass-2 1 P0 + 5 P1 fixed and verified; reviewer Pass 3 returned APPROVE; pytest 11/11, ruff, pyright --strict, arch_check PASS; committed to main"
+    }
+  ]
+}
