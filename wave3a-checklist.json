@@ -1,0 +1,36 @@
+{
+  "project": "verkt",
+  "wave": "Wave 3a — Bitemporal Memory, Authenticated RPC, CLI & Arena 3 Red-Team",
+  "items": [
+    {
+      "id": "W3a.1",
+      "title": "Implement src/verkt/memory/ (classic valid x tx bitemporal FTS5, Quarantine, Dream/Rollback <= 350 LOC) + live tests",
+      "status": "done",
+      "evidence": "345/350 LOC (fts.py, store.py, dream.py), live SQLite WAL+FTS5 tests PASS, int64/bool/ReDoS/quarantine/dream+rollback+drift verified"
+    },
+    {
+      "id": "W3a.2",
+      "title": "Implement src/verkt/rpc/ (SO_PEERCRED + HMAC verkt-rpc/1.0 host, mandatory skills_guard <= 250 LOC) + live UDS tests",
+      "status": "done",
+      "evidence": "244/250 LOC (host.py, skills_guard.py), live UDS tests PASS (0700/0600+uid, SO_PEERCRED, HMAC+future-skew replay, >1MiB cap, UNTRUSTED_DATA, extra=forbid, SkillGuard AST/alias/wildcard/symlink/control-tokens)"
+    },
+    {
+      "id": "W3a.3",
+      "title": "Implement src/verkt/cli.py (<= 100 LOC, lazy imports, cold-start < 120ms) + pyproject script + tests",
+      "status": "done",
+      "evidence": "97/100 LOC, stdlib-only, cold-start --version median 56.7ms (<120ms) with 0 pydantic/httpx/sqlite3 imports, [project.scripts] verkt installed, 6/6 live subprocess tests PASS"
+    },
+    {
+      "id": "W3a.4",
+      "title": "All CI gates (pytest, ruff, pyright --strict, arch_check <= 4500 LOC) + independent reviewer APPROVE + Wave 3a commit",
+      "status": "done",
+      "evidence": "pytest 55/55 PASS, ruff PASS, pyright --strict 0 errors, arch_check PASS (Hot-Path 1600/2000, Total 4046/4500 LOC), independent reviewer APPROVE (10/10 rubric)"
+    },
+    {
+      "id": "W3a.5",
+      "title": "Run external black-box Arena 3 red-team verification against Verkt core (0 runtime imports of harnessproof)",
+      "status": "in_progress",
+      "evidence": ""
+    }
+  ]
+}
