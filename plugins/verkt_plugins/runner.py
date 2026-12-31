@@ -280,6 +280,22 @@ def _build_mandate_provider(
     return _sign_mandate
 
 
+def _effective_system_prompt(
+    system_prompt: str | None,
+    enable_host_ops: bool,
+    plugin_catalog: Sequence[dict[str, Any]],
+) -> str | None:
+    if system_prompt is not None or not enable_host_ops or not plugin_catalog:
+        return system_prompt
+    names = ", ".join(str(e.get("tool_name", "")) for e in plugin_catalog if e.get("tool_name"))
+    return (
+        f"{_DEFAULT_SYSTEM_PROMPT} Host plugin 'host' is enabled via call_plugin_tool(plugin_id='host', "
+        f"tool_name=..., args=...): {names}. Use host.* tools (not sandboxed shell) for host OS diagnostics, "
+        "systemd units, files outside workspace, web fetch, or owner-approved host ops "
+        "(call tool_search(query='host') for exact arg schemas)."
+    )
+
+
 async def run_agent_task(
     *,
     workspace: str | Path,
@@ -332,6 +348,8 @@ async def run_agent_task(
 
     mandate_provider = _build_mandate_provider(owner_secret, mandate_approver)
 
+    eff_prompt = _effective_system_prompt(system_prompt, enable_host_ops, plugin_catalog)
+
     db = SqliteEngine(st_dir / "verkt.db")
     try:
         await db.migrate()
@@ -350,7 +368,7 @@ async def run_agent_task(
             context=_RunnerContextAdapter(
                 SqliteArtifactStore(db, st_dir / "blobs"),
                 max_context_tokens,
-                system_prompt=system_prompt,
+                system_prompt=eff_prompt,
             ),
             stop_gate=gate,
             ingress_sanitizer=sanitize_untrusted_input,
