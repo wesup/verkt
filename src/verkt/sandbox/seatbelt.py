@@ -7,6 +7,7 @@ import shutil
 import sys
 from collections.abc import Sequence
 from pathlib import Path
+from threading import Event
 
 from verkt.domain import BoundaryFacts, ExecutionGrant, IsolationState, is_within_any, norm_path
 from verkt.sandbox._proc import run_bounded_process
@@ -73,7 +74,7 @@ class SeatbeltSandbox:
     def run(
         self, argv: Sequence[str], *, grant: ExecutionGrant, cwd: str, require_ro: bool = False,
         extra_ro_binds: Sequence[tuple[str, str]] = (), extra_rw_binds: Sequence[tuple[str, str]] = (),
-        stdin_bytes: bytes = b"",
+        stdin_bytes: bytes = b"", cancel_event: Event | None = None,
     ) -> tuple[int, bytes, bytes, BoundaryFacts]:
         if sys.platform != "darwin" or not self._bin:
             raise OSError("Seatbelt sandbox is only available on macOS")
@@ -86,7 +87,7 @@ class SeatbeltSandbox:
         env = {k: v for k, v in os.environ.items() if k in grant.env_allowlist}
         code, out, err = run_bounded_process(
             [self._bin, "-p", profile, "--", *argv],
-            env=env, limits=grant.limits, stdin_bytes=stdin_bytes, cwd=str(cwd_norm),
+            env=env, limits=grant.limits, stdin_bytes=stdin_bytes, cwd=str(cwd_norm), cancel_event=cancel_event,
         )
         ws_mode = "ro" if (require_ro or not grant.rw_paths) else "rw_worktree"
         facts = BoundaryFacts(

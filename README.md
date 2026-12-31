@@ -14,12 +14,13 @@
 - [arch-checklist.json](file:///srv/projects/_personal/verkt/arch-checklist.json) — Default-FAIL чеклист готовности архитектуры.
 
 ## Состояние (31.12.2026)
-- Фаза: **Target Architecture APPROVED (`architect` Pass 2: `APPROVE`, 8 P0 + 6 P1 + 7 P2 закрыты)**.
-- Готовы и верифицированы на живом `sqlite3 3.46.1` и `Python 3.14`: [SPEC.md](file:///srv/projects/_personal/verkt/SPEC.md) (Rev 1.1), [docs/schema.sql](file:///srv/projects/_personal/verkt/docs/schema.sql), [docs/contracts.py](file:///srv/projects/_personal/verkt/docs/contracts.py), [arch-checklist.json](file:///srv/projects/_personal/verkt/arch-checklist.json).
+- **Wave 1 (Foundation & Security) — DONE (`main`, `3128dbf`, `reviewer APPROVE`):** `domain/`, `storage/` (SQLite WAL + fencing + migrations), `security/` (PEP + Taint + Core HMAC Mandate + linear-time Sanitizer), `sandbox/` (live Linux `bwrap` allowlist + macOS `seatbelt` + `cancel_event` SIGKILL), `tests/arch_check.py`.
+- **Wave 2 (Loop, Context, ACI & LLM) — DONE (`main`, `reviewer APPROVE`):** `llm/` (OpenAI-compat + Anthropic SSE + 3-tier JSON repair + `CapabilityRouter`), `context/` (`FrozenPrefix <= 2 500` tok + `OutputOffloader` + `DoomLoopBreaker` + 75% epoch compaction), `aci/` (6 static primitives + live RO `code_exec` UDS RPC + `AstStopGate`), `kernel/` (4-phase state machine + fencing heartbeat + write-ahead crash recovery + subagent reverse taint + hierarchical `root_run_id` budget).
+- **CI Gates:** `pytest` **38/38** (zero mocks at boundaries), `ruff`, `pyright --strict`, `arch_check` PASS · Hot-Path **`1 600 / 2 000`** LOC · Total Core **`3 360 / 4 500`** LOC.
 
 ## Следующий шаг
-Получить «да» Глеба на старт **Wave 1** (`domain/`, `storage/`, `security/`, `sandbox/`, `tests/arch_check.py`) + базовую структуру MIT-репо `verkt/`.
+1. **Wave 3a (локально, $0):** реализовать `src/verkt/memory/` (`<= 350` LOC: классическая битемпоральная память `valid_time × tx_time` + FTS5 + `QUARANTINED` + `dream`/`rollback`) + `cli.py` + `tests/test_memory.py` + внешний black-box red-team прогон `harnessproof` (Арена 3).
+2. **Wave 3b (после «да» Глеба на модель/бюджет):** живой бенчмарк Арен 1–5 (Terminal-Bench / AgentDojo / LongMemEval) против `OpenCode`/`Hermes`/`mini-swe-agent`.
 
 ## Открытые вопросы
-- Согласование финального имени `Verkt` (свободно на PyPI и в AI-экосистеме GitHub).
-- Выбор первой целевой модели/провайдера и бюджета на live-бенчмарк Арен 1–5 (Wave 3).
+- Выбор целевой модели/провайдера и бюджета на платный live-бенчмарк Арен 1–5 (Wave 3b).

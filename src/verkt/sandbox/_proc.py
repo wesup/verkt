@@ -9,6 +9,7 @@ import resource
 import selectors
 import signal
 import subprocess
+import threading
 import time
 
 from verkt.domain import ResourceLimits
@@ -35,6 +36,7 @@ def run_bounded_process(
     limits: ResourceLimits,
     stdin_bytes: bytes = b"",
     cwd: str | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[int, bytes, bytes]:
     """Run process in isolated process group with deadlock-free non-blocking stdin/stdout/stderr."""
     proc = subprocess.Popen(
@@ -62,15 +64,19 @@ def run_bounded_process(
 
     out_buf, err_buf = bytearray(), bytearray()
     deadline = time.monotonic() + limits.wall_timeout_sec
-    timed_out = False
+    timed_out, cancelled = False, False
 
     try:
         while sel.get_map():
+            if cancel_event is not None and cancel_event.is_set():
+                cancelled = True
+                break
             rem = deadline - time.monotonic()
             if rem <= 0:
                 timed_out = True
                 break
-            for key, _ in sel.select(timeout=min(rem, 0.25)):
+            poll_t = min(rem, 0.05 if cancel_event is not None else 0.25)
+            for key, _ in sel.select(timeout=poll_t):
                 if key.data == "in":
                     try:
                         written = os.write(key.fd, in_view[in_pos : in_pos + 16384])
@@ -104,14 +110,26 @@ def run_bounded_process(
                 with contextlib.suppress(OSError):
                     stream.close()
 
-    if not timed_out:
-        try:
-            code = proc.wait(timeout=max(0.05, deadline - time.monotonic()))
-            return code, bytes(out_buf), bytes(err_buf)
-        except subprocess.TimeoutExpired:
-            timed_out = True
+    if not timed_out and not cancelled:
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                cancelled = True
+                break
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                timed_out = True
+                break
+            try:
+                code = proc.wait(timeout=min(max(0.05, rem), 0.1 if cancel_event is not None else max(0.05, rem)))
+                return code, bytes(out_buf), bytes(err_buf)
+            except subprocess.TimeoutExpired:
+                if cancel_event is None:
+                    timed_out = True
+                    break
 
     with contextlib.suppress(ProcessLookupError):
         os.killpg(proc.pid, signal.SIGKILL)
     proc.wait()
+    if cancelled:
+        return 137, bytes(out_buf), bytes(err_buf) + b"\n[VERKT_SANDBOX_KILLED]"
     return 124, bytes(out_buf), bytes(err_buf) + b"\n[VERKT_SANDBOX_TIMEOUT]"

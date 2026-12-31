@@ -1,0 +1,42 @@
+{
+  "project": "verkt",
+  "wave": "Wave 2 — Loop, Context, ACI & LLM",
+  "items": [
+    {
+      "id": "W2.1",
+      "title": "Implement src/verkt/llm/ (OpenAI-compat + Anthropic SSE, 3-tier JSON repair, CapabilityRouter <= 350 LOC)",
+      "status": "done",
+      "evidence": "350/350 LOC (within cap), 5 live asyncio HTTP SSE tests (OpenAI, Anthropic, truncated streams, 3-tier repair, CapabilityRouter fail-closed), ruff + pyright --strict + arch_check PASS"
+    },
+    {
+      "id": "W2.2",
+      "title": "Implement src/verkt/context/ (FrozenPrefix <= 2500 tok, OutputOffloader, DoomLoopBreaker, Compaction <= 350 LOC)",
+      "status": "done",
+      "evidence": "266/350 LOC, 6 live tests with real SqliteArtifactStore + clean_cut_redact, ruff + pyright --strict + arch_check clean"
+    },
+    {
+      "id": "W2.3",
+      "title": "Implement src/verkt/aci/ (6 static primitives, live RO code_exec UDS RPC, Python AST Stop-Gate <= 500 LOC)",
+      "status": "done",
+      "evidence": "All 5 live tests pass (live bwrap RO code_exec UDS RPC + PEP + CODE_EXEC_LIMIT_TRIPPED + live git AstStopGate), ruff + pyright --strict + arch_check PASS"
+    },
+    {
+      "id": "W2.4",
+      "title": "Implement src/verkt/kernel/ (4-phase state machine, fencing lease, crash recovery, budget ledger, taint <= 950 LOC)",
+      "status": "done",
+      "evidence": "Implemented kernel/{ports,recovery,dispatch,engine}.py + SqliteRunStore in storage (297/300 LOC); ruff + pyright --strict + arch_check PASS"
+    },
+    {
+      "id": "W2.5",
+      "title": "Live integration & end-to-end tests (HTTP SSE, bwrap code_exec UDS, git AstStopGate, SQLite WAL crash recovery)",
+      "status": "done",
+      "evidence": "32/32 tests pass including 5 zero-mock kernel E2E live tests (code_exec UDS RPC, malformed JSON + Second-Order RCE, crash recovery RO vs RW, subagent reverse taint + root_run_id budget, doom-loop + AstStopGate)"
+    },
+    {
+      "id": "W2.6",
+      "title": "All CI gates (pytest, ruff, pyright --strict, arch_check) + independent reviewer APPROVE + Wave 2 git commit",
+      "status": "done",
+      "evidence": "All 10 Pass-1 findings (4 P0 + 6 P1) fixed & verified; reviewer Pass 2 returned APPROVE; pytest 38/38 (5.42s), ruff, pyright --strict, arch_check PASS (HOT_PATH 1600/2000, TOTAL 3360/4500 LOC)"
+    }
+  ]
+}

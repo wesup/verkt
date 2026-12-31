@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import sqlite3
 from collections.abc import Callable
 from pathlib import Path
@@ -12,20 +13,19 @@ T = TypeVar("T")
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
 
 
+_PRAGMAS = ("journal_mode=WAL", "synchronous=FULL", "foreign_keys=ON", "busy_timeout=5000", "temp_store=MEMORY")
+
+
 def _apply_pragmas(conn: sqlite3.Connection) -> None:
-    conn.execute("PRAGMA journal_mode = WAL")
-    conn.execute("PRAGMA synchronous = FULL")
-    conn.execute("PRAGMA foreign_keys = ON")
-    conn.execute("PRAGMA busy_timeout = 5000")
-    conn.execute("PRAGMA temp_store = MEMORY")
+    for p in _PRAGMAS:
+        conn.execute(f"PRAGMA {p}")
 
 
 class SqliteEngine:
     """Single-writer serialized async SQLite WAL engine (zero event-loop blocking)."""
 
     def __init__(self, db_path: str | Path) -> None:
-        self._db_path = str(db_path)
-        self._lock = asyncio.Lock()
+        self._db_path, self._lock = str(db_path), asyncio.Lock()
         self._conn = sqlite3.connect(self._db_path, isolation_level=None, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         _apply_pragmas(self._conn)
@@ -36,32 +36,27 @@ class SqliteEngine:
 
     async def migrate(self) -> None:
         sql = SCHEMA_PATH.read_text(encoding="utf-8")
-        def _apply() -> None:
-            self._conn.executescript(sql)
-            _apply_pragmas(self._conn)
         async with self._lock:
-            await asyncio.to_thread(_apply)
+            await asyncio.to_thread(lambda: (self._conn.executescript(sql), _apply_pragmas(self._conn)))
 
     async def backup_to(self, dest_path: str | Path) -> Path:
         target = Path(dest_path)
         target.parent.mkdir(parents=True, exist_ok=True)
-        def _do_backup() -> None:
-            dst = sqlite3.connect(str(target))
-            try:
-                self._conn.backup(dst)
-            finally:
-                dst.close()
         async with self._lock:
-            await asyncio.to_thread(_do_backup)
+            await asyncio.to_thread(self._backup_sync, target)
         return target
+
+    def _backup_sync(self, target: Path) -> None:
+        with contextlib.closing(sqlite3.connect(str(target))) as dst:
+            self._conn.backup(dst)
 
     async def run_write(self, fn: Callable[[sqlite3.Connection], T]) -> T:
         def _txn() -> T:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
-                result = fn(self._conn)
+                res = fn(self._conn)
                 self._conn.execute("COMMIT")
-                return result
+                return res
             except BaseException:
                 if self._conn.in_transaction:
                     self._conn.execute("ROLLBACK")

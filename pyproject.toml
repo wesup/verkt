@@ -45,4 +45,6 @@ ignore = ["S101", "S603"]
 [tool.pyright]
 pythonVersion = "3.12"
 typeCheckingMode = "strict"
+venvPath = "."
+venv = ".venv"
 include = ["src/verkt"]

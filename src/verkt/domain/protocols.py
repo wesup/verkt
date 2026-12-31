@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from threading import Event
 from typing import Any, Literal, Protocol, runtime_checkable
 
 from verkt.domain.models import (
@@ -27,7 +28,7 @@ class SandboxBackend(Protocol):
     def run(
         self, argv: Sequence[str], *, grant: ExecutionGrant, cwd: str, require_ro: bool = False,
         extra_ro_binds: Sequence[tuple[str, str]] = (), extra_rw_binds: Sequence[tuple[str, str]] = (),
-        stdin_bytes: bytes = b"",
+        stdin_bytes: bytes = b"", cancel_event: Event | None = None,
     ) -> tuple[int, bytes, bytes, BoundaryFacts]: ...
 
 

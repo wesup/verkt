@@ -6,6 +6,7 @@ import os
 import shutil
 from collections.abc import Sequence
 from pathlib import Path
+from threading import Event
 
 from verkt.domain import BoundaryFacts, ExecutionGrant, IsolationState, is_within_any, norm_path
 from verkt.sandbox._proc import run_bounded_process
@@ -101,14 +102,15 @@ class BubblewrapSandbox:
     def run(
         self, argv: Sequence[str], *, grant: ExecutionGrant, cwd: str, require_ro: bool = False,
         extra_ro_binds: Sequence[tuple[str, str]] = (), extra_rw_binds: Sequence[tuple[str, str]] = (),
-        stdin_bytes: bytes = b"",
+        stdin_bytes: bytes = b"", cancel_event: Event | None = None,
     ) -> tuple[int, bytes, bytes, BoundaryFacts]:
         full_argv = self.build_argv(
             argv, grant=grant, cwd=cwd, require_ro=require_ro,
             extra_ro_binds=extra_ro_binds, extra_rw_binds=extra_rw_binds,
         )
         code, out, err = run_bounded_process(
-            full_argv, env=self._sanitized_env(grant), limits=grant.limits, stdin_bytes=stdin_bytes
+            full_argv, env=self._sanitized_env(grant), limits=grant.limits,
+            stdin_bytes=stdin_bytes, cancel_event=cancel_event,
         )
         ws_mode = "ro" if (require_ro or not grant.rw_paths) else "rw_worktree"
         facts = BoundaryFacts(
