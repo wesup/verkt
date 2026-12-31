@@ -24,7 +24,26 @@ CONTROL_BASENAMES: frozenset[str] = frozenset({
 })
 CONTROL_SUFFIXES: tuple[str, ...] = (".pth", ".sh", ".bash", ".zsh")
 CONTROL_DIR_NAMES: frozenset[str] = frozenset({".github", ".git", ".verkt"})
+SECRET_DIR_NAMES: frozenset[str] = frozenset({".ssh", ".aws", ".gnupg"})
+SECRET_BASENAMES: frozenset[str] = frozenset({
+    "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", ".netrc", ".npmrc", ".pypirc", "credentials.json",
+})
+SECRET_SUFFIXES: tuple[str, ...] = (".pem", ".key", ".p12", ".pfx")
 PATH_REQUIRED_TOOLS: frozenset[str] = frozenset({"file"})
+
+
+def is_secret_path(raw_path: str, workspace_root: str) -> bool:
+    """Case-insensitive secret-file detector blocking credential exfil without OwnerMandate."""
+    resolved = norm_path(raw_path)
+    ws = norm_path(workspace_root)
+    rel = resolved.relative_to(ws) if resolved.is_relative_to(ws) else resolved
+    parts_low = [p.lower() for p in rel.parts]
+    if any(part in SECRET_DIR_NAMES for part in parts_low):
+        return True
+    name = resolved.name.lower()
+    if name == ".env" or name.startswith(".env.") or name in SECRET_BASENAMES:
+        return True
+    return any(name.endswith(sfx) for sfx in SECRET_SUFFIXES)
 
 
 def is_control_path(raw_path: str, workspace_root: str) -> bool:
@@ -101,6 +120,17 @@ class CorePolicyEnforcementPoint:
                 return PolicyDecision(False, f"tier3_path_out_of_grant:{raw_p}", forced_memory_trust=mem_trust)
 
         if intent.risk_tier == RiskTier.RO:
+            for raw_p in intent.target_paths:
+                if is_secret_path(raw_p, grant.workspace_root):
+                    if self._valid_mandate(intent, mandate, ts):
+                        return PolicyDecision(
+                            True, "allow_secret_read_with_mandate",
+                            requires_mandate=True, forced_memory_trust=mem_trust,
+                        )
+                    return PolicyDecision(
+                        False, f"secret_path_read_requires_mandate:{raw_p}",
+                        requires_mandate=True, forced_memory_trust=mem_trust,
+                    )
             return PolicyDecision(True, "allow_ro", forced_memory_trust=mem_trust)
 
         if intent.risk_tier == RiskTier.RW_WORKTREE:

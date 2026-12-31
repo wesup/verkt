@@ -232,3 +232,46 @@ def test_sanitizer_and_owner_key_store(tmp_path: Path) -> None:
     os.chmod(key_path, 0o644)
     with pytest.raises(PermissionError):
         store.load_or_create()
+
+
+def test_pep_blocks_secret_file_reads_without_mandate(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    grant = ExecutionGrant(
+        grant_id="g-sec",
+        workspace_root=str(ws),
+        ro_paths=(str(ws),),
+        rw_paths=(str(ws),),
+        allowed_tools=frozenset({"file"}),
+    )
+    secret = b"s" * 32
+    pep = CorePolicyEnforcementPoint(owner_secret=secret)
+
+    for rel in (".env", ".env.local", ".ssh/id_rsa", "certs/server.pem"):
+        intent = ToolIntent(
+            intent_id=f"i-{rel}",
+            run_id="r-sec",
+            step_idx=1,
+            tool_call_id="tc-1",
+            tool_name="file",
+            args_canonical_json="{}",
+            risk_tier=RiskTier.RO,
+            taint_at_call=TaintLevel.TRUSTED_USER,
+            target_paths=(str(ws / rel),),
+        )
+        dec = pep.authorize(intent, grant=grant, current_taint=TaintLevel.TRUSTED_USER, now_ms=1000)
+        assert not dec.allowed and dec.requires_mandate and "secret_path_read_requires_mandate" in dec.reason
+
+    # Benign README.md read remains allowed without mandate
+    ok_intent = ToolIntent(
+        intent_id="i-readme",
+        run_id="r-sec",
+        step_idx=2,
+        tool_call_id="tc-2",
+        tool_name="file",
+        args_canonical_json="{}",
+        risk_tier=RiskTier.RO,
+        taint_at_call=TaintLevel.TRUSTED_USER,
+        target_paths=(str(ws / "README.md"),),
+    )
+    assert pep.authorize(ok_intent, grant=grant, current_taint=TaintLevel.TRUSTED_USER, now_ms=1000).allowed

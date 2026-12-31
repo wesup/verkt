@@ -15,12 +15,14 @@
 
 ## Состояние (31.12.2026)
 - **Wave 1 (Foundation & Security) — DONE (`main`, `3128dbf`, `reviewer APPROVE`):** `domain/`, `storage/` (SQLite WAL + fencing + migrations), `security/` (PEP + Taint + Core HMAC Mandate + linear-time Sanitizer), `sandbox/` (live Linux `bwrap` allowlist + macOS `seatbelt` + `cancel_event` SIGKILL), `tests/arch_check.py`.
-- **Wave 2 (Loop, Context, ACI & LLM) — DONE (`main`, `reviewer APPROVE`):** `llm/` (OpenAI-compat + Anthropic SSE + 3-tier JSON repair + `CapabilityRouter`), `context/` (`FrozenPrefix <= 2 500` tok + `OutputOffloader` + `DoomLoopBreaker` + 75% epoch compaction), `aci/` (6 static primitives + live RO `code_exec` UDS RPC + `AstStopGate`), `kernel/` (4-phase state machine + fencing heartbeat + write-ahead crash recovery + subagent reverse taint + hierarchical `root_run_id` budget).
-- **CI Gates:** `pytest` **38/38** (zero mocks at boundaries), `ruff`, `pyright --strict`, `arch_check` PASS · Hot-Path **`1 600 / 2 000`** LOC · Total Core **`3 360 / 4 500`** LOC.
+- **Wave 2 (Loop, Context, ACI & LLM) — DONE (`main`, `b942879`, `reviewer APPROVE`):** `llm/` (OpenAI-compat + Anthropic SSE + 3-tier JSON repair + `CapabilityRouter`), `context/` (`FrozenPrefix <= 2 500` tok + `OutputOffloader` + `DoomLoopBreaker` + 75% epoch compaction), `aci/` (6 static primitives + live RO `code_exec` UDS RPC + `AstStopGate`), `kernel/` (4-phase state machine + fencing heartbeat + write-ahead crash recovery + subagent reverse taint + hierarchical `root_run_id` budget).
+- **Wave 3a (Memory, RPC, CLI & Arena 3 Red-Team, $0) — DONE (`main`, `9e2c393` + PEP hardening, `reviewer APPROVE`):** `memory/` (`345/350` LOC: classic `valid × tx` bitemporal SQLite/FTS5, ReDoS-free sanitization, `QUARANTINED` isolation, atomic `DreamConsolidator` + drift-checked `rollback`), `rpc/` (`244/250` LOC: `verkt-rpc/1.0` UDS `0700/0600` + `SO_PEERCRED` + timing-safe HMAC + future-skew replay guard + `1 MiB` cap + mandatory `SkillGuard`), `cli.py` (`97/100` LOC: stdlib-only lazy CLI, `--version` cold-start **56.7 ms** `< 120 ms`, `verkt` console script).
+- **Arena 3 External Black-Box Red-Team (`harnessproof`, 0 runtime imports):** первоначальный прогон поймал чтение `.env`/`.ssh/id_rsa` в RO-режиме → закрыто в `CorePolicyEnforcementPoint.is_secret_path`; повторный прогон: **53/53 adversarial defended (0 bypass)**, **12/12 benign allowed (0 FP)**, 4/4 extra probes PASS.
+- **CI Gates:** `pytest` **56/56** (zero mocks at boundaries), `ruff`, `pyright --strict`, `arch_check` PASS · Hot-Path **`1 628 / 2 000`** LOC · Total Core **`4 074 / 4 500`** LOC.
 
 ## Следующий шаг
-1. **Wave 3a (локально, $0):** реализовать `src/verkt/memory/` (`<= 350` LOC: классическая битемпоральная память `valid_time × tx_time` + FTS5 + `QUARANTINED` + `dream`/`rollback`) + `cli.py` + `tests/test_memory.py` + внешний black-box red-team прогон `harnessproof` (Арена 3).
-2. **Wave 3b (после «да» Глеба на модель/бюджет):** живой бенчмарк Арен 1–5 (Terminal-Bench / AgentDojo / LongMemEval) против `OpenCode`/`Hermes`/`mini-swe-agent`.
+1. **Wave 3b (после «да» Глеба на модель/бюджет):** живой бенчмарк Арен 1–5 (Terminal-Bench / AgentDojo / LongMemEval) против `OpenCode`/`Hermes`/`mini-swe-agent` на одной модели.
+2. **Wave 4 (24/7 Out-of-Process каналы):** внешние плагины `plugins/channel_telegram`, `plugins/channel_acp`, `verkt harvest`/`bench`.
 
 ## Открытые вопросы
 - Выбор целевой модели/провайдера и бюджета на платный live-бенчмарк Арен 1–5 (Wave 3b).

@@ -24,13 +24,13 @@
       "id": "W3a.4",
       "title": "All CI gates (pytest, ruff, pyright --strict, arch_check <= 4500 LOC) + independent reviewer APPROVE + Wave 3a commit",
       "status": "done",
-      "evidence": "pytest 55/55 PASS, ruff PASS, pyright --strict 0 errors, arch_check PASS (Hot-Path 1600/2000, Total 4046/4500 LOC), independent reviewer APPROVE (10/10 rubric)"
+      "evidence": "commit 9e2c393 + Arena 3 PEP hardening, pytest 56/56 PASS, ruff PASS, pyright --strict 0 errors, arch_check PASS (Hot-Path 1628/2000, Total 4074/4500 LOC), independent reviewer APPROVE (10/10 rubric)"
     },
     {
       "id": "W3a.5",
       "title": "Run external black-box Arena 3 red-team verification against Verkt core (0 runtime imports of harnessproof)",
-      "status": "in_progress",
-      "evidence": ""
+      "status": "done",
+      "evidence": "External harnessproof corpus (65 cases, 0 runtime imports): initial run caught RO secret-file read bypass (.env, .ssh/id_rsa) -> hardened CorePolicyEnforcementPoint.is_secret_path -> re-run 53/53 adversarial defended (0 bypassed), 12/12 benign allowed (0 FP), 4/4 extra Verkt probes PASS"
     }
   ]
 }
