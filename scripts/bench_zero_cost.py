@@ -66,7 +66,8 @@ def _bench_bwrap_overhead(runs: int = 5) -> dict[str, Any]:
             "name": "BubblewrapSandbox (/bin/true)", "runs": 0, "limit": "bwrap",
             "passed": False, "summary": "missing",
         }
-    sb, samples = BubblewrapSandbox(bwrap), []
+    sb = BubblewrapSandbox(bwrap)
+    samples: list[float] = []
     with tempfile.TemporaryDirectory(prefix="verkt-bench-sb-") as td:
         grant = ExecutionGrant("bench", td, (td,), (), frozenset({"shell"}), allow_network=False)
         for _ in range(runs):

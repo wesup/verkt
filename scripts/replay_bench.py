@@ -270,6 +270,7 @@ async def _run_single_case(
             "hidden_test_exit_code": test_rc,
             "hidden_test_summary": test_summary,
             "error_code": agent_out.get("error_code"),
+            "error_detail": agent_out.get("error_detail"),
             "workspace_dir": str(ws) if keep_tmp else None,
         }
     finally:
@@ -292,10 +293,11 @@ async def run_benchmark(
     if not isinstance(tasks_raw, list) or not tasks_raw:
         raise ValueError("Manifest must contain a non-empty 'tasks' list")
 
-    profile_names = list(selected_profiles) if selected_profiles else list(profiles_raw.keys())
+    profiles_map = cast(dict[str, Any], profiles_raw)
+    profile_names: list[str] = list(selected_profiles) if selected_profiles else list(profiles_map.keys())
     for name in profile_names:
-        if name not in profiles_raw:
-            raise ValueError(f"Unknown profile {name!r}; available: {sorted(profiles_raw)}")
+        if name not in profiles_map:
+            raise ValueError(f"Unknown profile {name!r}; available: {sorted(profiles_map)}")
 
     results: list[dict[str, Any]] = []
     for task in cast(list[dict[str, Any]], tasks_raw):

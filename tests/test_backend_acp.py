@@ -585,7 +585,7 @@ async def test_telegram_config_and_shared_acp_backend_lifecycle(tmp_path: Path) 
         assert home_dir.is_dir()
     finally:
         await bot.close()
-    assert bot._shared_backend is None
+    assert bot._shared_backends == {}
     assert pid is not None and home_dir is not None
     assert not home_dir.exists()
     await asyncio.sleep(0.05)

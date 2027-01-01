@@ -29,12 +29,28 @@ from verkt.security.sanitizer import clean_cut_redact
 from verkt.storage.engine import SqliteEngine
 from verkt.storage.stores import SqliteSecurityAuditStore
 from verkt_plugins.backend_acp import VALID_EFFORTS, AcpPersistentBackend, EffortLevel, validate_effort
+from verkt_plugins.external_tools import (
+    ExternalToolSpec,
+    build_external_tools_plugin,
+    load_external_tools_config,
+)
 from verkt_plugins.host_ops import is_denied_host_path
+from verkt_plugins.profile_topics import (
+    TopicProfile,
+    TopicsRegistry,
+    WorkspaceLockManager,
+    build_topic_context_sections,
+    default_topic_state_path,
+    load_topics_config,
+    read_context_file_safe,
+    write_topic_state_safe,
+)
+from verkt_plugins.review_loop import validate_max_review_rounds
 from verkt_plugins.runner import VALID_BACKENDS, BackendName, run_agent_task
 from verkt_plugins.tg_approvals import ApprovalTaskManager
 
 _NAMESPACE = "telegram"
-_CONTROL_CMDS = frozenset({"/approve", "/deny", "/cancel", "/start", "/help", "/status"})
+_CONTROL_CMDS = frozenset({"/approve", "/deny", "/cancel", "/start", "/help", "/status", "/topic"})
 _FORBIDDEN_CD = frozenset(Path(p) for p in ("/", "/etc", "/proc", "/sys", "/dev", "/boot", "/usr", "/var"))
 _MAX_CHUNK_LEN, _MAX_HISTORY, _PROMPT_HISTORY, _TURN_CLIP, _MAX_SESSIONS = 3900, 20, 4, 800, 256
 SessionKey = tuple[int, int | None]
@@ -113,6 +129,9 @@ class TelegramConfig:
     deny_paths: tuple[str, ...] = ()
     protected_units: tuple[str, ...] = ()
     approval_timeout_sec: float = 120.0
+    topics_config: Path | None = None
+    external_tools_config: Path | None = None
+    max_review_rounds: int = 0
 
     def __post_init__(self) -> None:
         tok, base = cast(object, self.bot_token), cast(object, self.api_base)
@@ -141,6 +160,16 @@ class TelegramConfig:
         dm.require_pos_finite_float("timeout_sec", self.timeout_sec)
         dm.require_pos_int("poll_timeout_sec", self.poll_timeout_sec)
         dm.require_pos_finite_float("approval_timeout_sec", self.approval_timeout_sec)
+        validate_max_review_rounds(self.max_review_rounds)
+        for opt_n, opt_v in (
+            ("topics_config", cast(object, self.topics_config)),
+            ("external_tools_config", cast(object, self.external_tools_config)),
+        ):
+            if opt_v is not None:
+                bad_str = isinstance(opt_v, str) and (not opt_v.strip() or "\x00" in opt_v)
+                if not isinstance(opt_v, (Path, str)) or bad_str:
+                    raise ValueError(f"{opt_n} must be a non-empty Path or None")
+                object.__setattr__(self, opt_n, Path(opt_v))
         for sn, sv in (("deny_paths", self.deny_paths), ("protected_units", self.protected_units)):
             if not isinstance(cast(object, sv), tuple) or any(
                 not isinstance(cast(object, x), str) or not x.strip() or "\x00" in x for x in sv
@@ -163,9 +192,20 @@ class TelegramChannelBot:
         self._memory, self._dream = BitemporalMemoryStore(self._db), DreamConsolidator(self._db)
         self._audit, self._gate = SqliteSecurityAuditStore(self._db), AstStopGate()
         self._approvals = ApprovalTaskManager()
+        self._ws_locks = WorkspaceLockManager()
+        self._topics: TopicsRegistry | None = (
+            load_topics_config(cfg.topics_config, state_dir=cfg.state_dir, deny_paths=cfg.deny_paths)
+            if cfg.topics_config is not None
+            else None
+        )
+        self._external_tools: tuple[ExternalToolSpec, ...] = ()
+        if cfg.external_tools_config is not None:
+            eff_deny = (*cfg.deny_paths, str(cfg.state_dir))
+            self._external_tools = load_external_tools_config(cfg.external_tools_config, deny_paths=eff_deny)
+            build_external_tools_plugin(self._external_tools, deny_paths=eff_deny)
         self._client: httpx.AsyncClient | None = None
-        self._shared_backend: AcpPersistentBackend | None = None
-        self._locks: OrderedDict[int, asyncio.Lock] = OrderedDict()
+        self._shared_backends: dict[EffortLevel, AcpPersistentBackend] = {}
+        self._locks: OrderedDict[SessionKey, asyncio.Lock] = OrderedDict()
         self._history: OrderedDict[SessionKey, list[tuple[str, str]]] = OrderedDict()
         self._ro_override: OrderedDict[SessionKey, bool] = OrderedDict()
         self._ws_override: OrderedDict[SessionKey, Path] = OrderedDict()
@@ -183,28 +223,30 @@ class TelegramChannelBot:
         if self._closed:
             return
         self._closed, self._started, client, self._client = True, False, self._client, None
-        shared, self._shared_backend = self._shared_backend, None
+        backends = list(self._shared_backends.values())
+        self._shared_backends.clear()
         async with contextlib.AsyncExitStack() as stack:
             stack.push_async_callback(self._db.close)
             if client is not None:
                 stack.push_async_callback(client.aclose)
-            if shared is not None:
-                stack.push_async_callback(shared.close)
+            for backend in backends:
+                stack.push_async_callback(backend.close)
             await self._approvals.close()
 
-    def _get_shared_backend(self) -> AcpPersistentBackend | None:
+    def _get_shared_backend(self, effort: EffortLevel | None = None) -> AcpPersistentBackend | None:
         if self._cfg.backend != "acp-agy":
             return None
-        if self._shared_backend is None:
+        eff = effort if effort is not None else self._cfg.effort
+        if eff not in self._shared_backends:
             acp_bin = (self._cfg.cli_bin or os.environ.get("VERKT_ACP_BIN", "")).strip()
             if not acp_bin:
                 raise dm.VerktError("cli_bin or VERKT_ACP_BIN is required for backend 'acp-agy'")
             oauth = self._cfg.acp_oauth_file or (os.environ.get("VERKT_ACP_OAUTH_FILE", "").strip() or None)
-            self._shared_backend = AcpPersistentBackend(
-                acp_bin, model=self._cfg.model, effort=self._cfg.effort,
+            self._shared_backends[eff] = AcpPersistentBackend(
+                acp_bin, model=self._cfg.model, effort=eff,
                 oauth_token_file=oauth, timeout_sec=self._cfg.timeout_sec,
             )
-        return self._shared_backend
+        return self._shared_backends[eff]
 
     async def __aenter__(self) -> TelegramChannelBot:
         await self.start()
@@ -213,20 +255,54 @@ class TelegramChannelBot:
     async def __aexit__(self, *_exc: object) -> None:
         await self.close()
 
+    def _topic_for(self, skey: SessionKey) -> TopicProfile | None:
+        return self._topics.resolve(skey) if self._topics is not None else None
+
+    def _ro_ceiling(self, skey: SessionKey) -> bool:
+        topic = self._topic_for(skey)
+        return self._cfg.readonly or bool(topic is not None and topic.readonly)
+
     def _is_readonly(self, skey: SessionKey) -> bool:
-        return _lru_get(self._ro_override, skey, self._cfg.readonly)
+        return True if self._ro_ceiling(skey) else _lru_get(self._ro_override, skey, self._cfg.readonly)
 
     def _active_ws(self, skey: SessionKey) -> Path:
-        return _lru_get(self._ws_override, skey, self._cfg.workspace)
+        topic = self._topic_for(skey)
+        default_ws = topic.workspace if topic is not None else self._cfg.workspace
+        return _lru_get(self._ws_override, skey, default_ws)
+
+    def _net_ceiling(self, skey: SessionKey) -> bool:
+        topic = self._topic_for(skey)
+        topic_ok = True if (topic is None or topic.allow_network is None) else topic.allow_network
+        return self._cfg.allow_network and topic_ok
 
     def _net_on(self, skey: SessionKey) -> bool:
-        return self._cfg.allow_network and _lru_get(self._net_override, skey, True)
+        return self._net_ceiling(skey) and _lru_get(self._net_override, skey, True)
 
-    def _get_lock(self, chat_id: int) -> asyncio.Lock:
-        lock = self._locks.setdefault(chat_id, asyncio.Lock())
-        self._locks.move_to_end(chat_id)
+    def _host_ops_on(self, skey: SessionKey) -> bool:
+        topic = self._topic_for(skey)
+        topic_ok = True if (topic is None or topic.enable_host_ops is None) else topic.enable_host_ops
+        return self._cfg.enable_host_ops and topic_ok
+
+    def _memory_namespace(self, skey: SessionKey) -> str:
+        if (topic := self._topic_for(skey)) is not None:
+            return topic.memory_namespace
+        if self._topics is not None and skey[1] is not None:
+            return f"telegram:{skey[0]}:{skey[1]}"
+        return _NAMESPACE
+
+    def _active_ext_count(self, topic: TopicProfile | None) -> int:
+        if not self._external_tools:
+            return 0
+        if topic is None or topic.allowed_external_tools is None:
+            return len(self._external_tools)
+        allowed = set(topic.allowed_external_tools)
+        return sum(1 for s in self._external_tools if s.name in allowed or f"ext.{s.name}" in allowed)
+
+    def _get_lock(self, skey: SessionKey) -> asyncio.Lock:
+        lock = self._locks.setdefault(skey, asyncio.Lock())
+        self._locks.move_to_end(skey)
         while len(self._locks) > _MAX_SESSIONS:
-            evict_k = next((k for k, lk in self._locks.items() if k != chat_id and not lk.locked()), None)
+            evict_k = next((k for k, lk in self._locks.items() if k != skey and not lk.locked()), None)
             if evict_k is None:
                 break
             del self._locks[evict_k]
@@ -291,46 +367,97 @@ class TelegramChannelBot:
             return "Rejected /cd: workspace cannot overlap state_dir."
         if p in _FORBIDDEN_CD or is_secret_path(str(p), "/") or is_denied_host_path(str(p), self._cfg.deny_paths):
             return f"Rejected /cd: forbidden path: {p}"
+        topic = self._topic_for(skey)
+        if topic is not None and topic.lock_workspace and not p.is_relative_to(topic.workspace):
+            return f"Rejected /cd: workspace is locked to {topic.workspace}"
         _lru_set(self._ws_override, skey, p)
         return f"Workspace changed to: {p}"
 
     def _handle_net(self, arg: str, skey: SessionKey) -> str:
         mode = arg.strip().lower()
+        ceil_on = self._net_ceiling(skey)
         if not mode:
-            cur = "ON" if self._net_on(skey) else "OFF"
-            ceil = "ON" if self._cfg.allow_network else "OFF"
-            return f"network: {cur} (ceiling: {ceil})"
+            return f"network: {'ON' if self._net_on(skey) else 'OFF'} (ceiling: {'ON' if ceil_on else 'OFF'})"
         if mode == "off":
             _lru_set(self._net_override, skey, False)
             return "Session network set to OFF."
         if mode == "on":
-            if not self._cfg.allow_network:
-                return "Rejected /net on: bot was launched without --allow-network."
+            if not ceil_on:
+                return "Rejected /net on: network ceiling is OFF for this bot/topic."
             _lru_set(self._net_override, skey, True)
             return "Session network set to ON."
         return "Usage: /net [on|off]"
 
+    def _handle_topic_cmd(self, skey: SessionKey) -> str:
+        if self._topics is None:
+            return "No topics configured."
+        if (topic := self._topic_for(skey)) is not None:
+            eff = topic.effort or self._cfg.effort
+            rr = topic.max_review_rounds if topic.max_review_rounds is not None else self._cfg.max_review_rounds
+            return (
+                f"topic: {topic.topic_id}\nworkspace: {topic.workspace}\nnamespace: {topic.memory_namespace}\n"
+                f"lock_workspace: {topic.lock_workspace}\neffort: {eff}\nreview_rounds: {rr}"
+            )
+        names = ", ".join(p.topic_id for p in self._topics.list_profiles()) or "(none)"
+        return f"No active topic for this session. Configured topics: {names}"
+
+    def _handle_state_cmd(self, arg: str, skey: SessionKey) -> str:
+        topic = self._topic_for(skey)
+        if topic is None:
+            return "No active topic profile for /state."
+        state_path = default_topic_state_path(topic, state_dir=self._cfg.state_dir)
+        raw = arg.strip()
+        if not raw:
+            try:
+                allowed_root = (self._cfg.state_dir / "topics") if topic.state_md is None else None
+                content = read_context_file_safe(state_path, allowed_root=allowed_root, deny_paths=self._cfg.deny_paths)
+            except (PermissionError, ValueError, OSError) as exc:
+                return f"Rejected /state read: {exc}"
+            return content if (content and content.strip()) else "(empty topic state)"
+        try:
+            write_topic_state_safe(state_path, raw, state_dir=self._cfg.state_dir)
+        except (PermissionError, ValueError, OSError) as exc:
+            return f"Rejected /state write: {exc}"
+        return f"Updated topic state ({topic.topic_id})."
+
     async def _handle_command(self, cmd: str, arg: str, *, uid: int, chat_id: int, skey: SessionKey) -> str:
         ro, ws = self._is_readonly(skey), self._active_ws(skey)
+        topic, ns = self._topic_for(skey), self._memory_namespace(skey)
         if cmd in ("/start", "/help"):
             return (
                 f"Verkt Telegram Channel ({'RO' if ro else 'RW'} · {self._cfg.backend})\nCommands:\n"
-                "/status · /cd [path] · /net [on|off]\n/ro · /rw · /cancel · /reset\n"
+                "/status · /topic · /state [text] · /cd [path] · /net [on|off]\n/ro · /rw · /cancel · /reset\n"
                 "/approve <id> · /deny <id>\n/remember <key> = <value> · /memory [query]\n"
                 "/dream · /rollback <dream_id> · /gate"
             )
+        if cmd == "/topic":
+            return self._handle_topic_cmd(skey)
+        if cmd == "/state":
+            return self._handle_state_cmd(arg, skey)
         if cmd == "/status":
-            facts = await self._memory.recall(dm.MemoryQuery(namespace=_NAMESPACE, query_text="", limit=1000))
-            return (
-                f"workspace: {ws}\nbackend: {self._cfg.backend}\nmode: {'RO' if ro else 'RW'}\n"
-                f"network: {'ON' if self._net_on(skey) else 'OFF'}\n"
-                f"host_ops: {'ON' if self._cfg.enable_host_ops else 'OFF'}\n"
-                f"trusted_facts: {len(facts)}\nhistory_pairs: {len(self._history.get(skey, []))}"
+            facts = await self._memory.recall(dm.MemoryQuery(namespace=ns, query_text="", limit=1000))
+            eff = topic.effort if (topic is not None and topic.effort is not None) else self._cfg.effort
+            rr = (
+                topic.max_review_rounds
+                if (topic is not None and topic.max_review_rounds is not None)
+                else self._cfg.max_review_rounds
             )
+            lines = [
+                f"workspace: {ws}", f"backend: {self._cfg.backend}", f"mode: {'RO' if ro else 'RW'}",
+                f"network: {'ON' if self._net_on(skey) else 'OFF'}",
+                f"host_ops: {'ON' if self._host_ops_on(skey) else 'OFF'}",
+                f"trusted_facts: {len(facts)}", f"history_pairs: {len(self._history.get(skey, []))}",
+                f"namespace: {ns}", f"effort: {eff}", f"review_rounds: {rr}",
+            ]
+            if topic is not None:
+                lines.append(f"topic: {topic.topic_id}")
+            if (ext_cnt := self._active_ext_count(topic)) > 0:
+                lines.append(f"ext_tools: {ext_cnt}")
+            return "\n".join(lines)
         if cmd in ("/approve", "/deny"):
-            return self._approvals.resolve(chat_id, arg, approve=(cmd == "/approve"), uid=uid)
+            return self._approvals.resolve(skey, arg, approve=(cmd == "/approve"), uid=uid)
         if cmd == "/cancel":
-            return "Cancelled active run." if self._approvals.cancel_chat(chat_id) else "No active run in this chat."
+            return "Cancelled active run." if self._approvals.cancel_chat(skey) else "No active run in this chat."
         if cmd == "/cd":
             return self._handle_cd(arg, skey)
         if cmd == "/net":
@@ -342,17 +469,17 @@ class TelegramChannelBot:
                 return "Usage: /remember <key> = <value>"
             now = _now_ms()
             await self._memory.upsert(dm.MemoryFact(
-                fact_id=uuid.uuid4().hex, namespace=_NAMESPACE, entity_key=key, value_text=val,
+                fact_id=uuid.uuid4().hex, namespace=ns, entity_key=key, value_text=val,
                 source_kind="user_explicit", provenance_ref=f"tg:{uid}:{chat_id}",
                 trust_level=dm.TrustLevel.TRUSTED, valid_from_ms=now, tx_from_ms=now,
             ))
             return f"Remembered (TRUSTED): {key} = {val}"
         if cmd == "/memory":
-            q = dm.MemoryQuery(_NAMESPACE, arg.strip(), include_quarantined=False, limit=8)
+            q = dm.MemoryQuery(ns, arg.strip(), include_quarantined=False, limit=8)
             facts = await self._memory.recall(q)
             return "\n".join(f"- {f.entity_key} = {f.value_text}" for f in facts) if facts else "No TRUSTED memories."
         if cmd == "/dream":
-            res = await self._dream.consolidate(namespace=_NAMESPACE, now_ms=_now_ms())
+            res = await self._dream.consolidate(namespace=ns, now_ms=_now_ms())
             h = f"{res.state_hash_before[:12]} -> {res.state_hash_after[:12]}"
             return f"Dream consolidated: {res.consolidated_count} duplicate(s)\ndream_id: {res.dream_id}\nhash: {h}"
         if cmd == "/rollback":
@@ -369,6 +496,8 @@ class TelegramChannelBot:
                 return "Stop-Gate: PASS (0 violations)"
             return f"Stop-Gate: FAIL ({len(violations)} violation(s))\n" + "\n".join(f"- {v}" for v in violations[:20])
         if cmd in ("/ro", "/rw"):
+            if cmd == "/rw" and self._ro_ceiling(skey):
+                return "Rejected /rw: readonly ceiling is enforced for this bot/topic."
             _lru_set(self._ro_override, skey, cmd == "/ro")
             return f"Session mode set to {'RO (read-only)' if cmd == '/ro' else 'RW (read-write)'}."
         if cmd == "/reset":
@@ -381,10 +510,18 @@ class TelegramChannelBot:
         cancel_event: asyncio.Event | None = None,
     ) -> str:
         await self._send_typing(chat_id, thread_id=thread_id)
-        facts = await self._memory.recall(dm.MemoryQuery(_NAMESPACE, text, include_quarantined=False, limit=5))
-        sections = (
-            ["[Trusted Memory]\n" + "\n".join(f"- {f.entity_key}: {f.value_text}" for f in facts)] if facts else []
-        )
+        topic, ns = self._topic_for(skey), self._memory_namespace(skey)
+        sections: list[str] = []
+        if topic is not None:
+            try:
+                sections.extend(
+                    build_topic_context_sections(topic, state_dir=self._cfg.state_dir, deny_paths=self._cfg.deny_paths),
+                )
+            except PermissionError as exc:
+                return f"Topic context rejected (PermissionError): {_redact_token(str(exc), self._cfg.bot_token)}"
+        facts = await self._memory.recall(dm.MemoryQuery(ns, text, include_quarantined=False, limit=5))
+        if facts:
+            sections.append("[Trusted Memory]\n" + "\n".join(f"- {f.entity_key}: {f.value_text}" for f in facts))
         if skey in self._history:
             self._history.move_to_end(skey)
         if recent := self._history.get(skey, [])[-_PROMPT_HISTORY:]:
@@ -392,6 +529,13 @@ class TelegramChannelBot:
             sections.append(f"[Recent Dialogue]\n{hist_s}")
         sections.append(f"[User Message]\n{text}")
         ws, ro, net = self._active_ws(skey), self._is_readonly(skey), self._net_on(skey)
+        host_ops = self._host_ops_on(skey)
+        eff = topic.effort if (topic is not None and topic.effort is not None) else self._cfg.effort
+        rr = (
+            topic.max_review_rounds
+            if (topic is not None and topic.max_review_rounds is not None)
+            else self._cfg.max_review_rounds
+        )
         use_gate, t0 = (self._cfg.stop_gate and (ws / ".git").exists()), time.monotonic()
 
         async def _approve(intent: dm.ToolIntent, decision: dm.PolicyDecision) -> str | None:
@@ -401,21 +545,25 @@ class TelegramChannelBot:
                 f"taint: {intent.taint_at_call.value}\nargs: {r_args}\n/approve {{req_id}}\n/deny {{req_id}}"
             )
             return await self._approvals.request_approval(
-                chat_id, lambda m: self._send_message(chat_id, m, thread_id=thread_id),
+                skey, lambda m: self._send_message(chat_id, m, thread_id=thread_id),
                 msg, timeout_sec=self._cfg.approval_timeout_sec,
             )
 
         try:
-            res = await run_agent_task(
-                prompt="\n\n".join(sections), workspace=ws, state_dir=self._cfg.state_dir,
-                backend=self._cfg.backend, model=self._cfg.model, cli_bin=self._cfg.cli_bin,
-                effort=self._cfg.effort, acp_oauth_file=self._cfg.acp_oauth_file,
-                model_backend=self._get_shared_backend(),
-                readonly=ro, stop_gate=use_gate, timeout_sec=self._cfg.timeout_sec,
-                allow_network=net, enable_host_ops=self._cfg.enable_host_ops,
-                host_deny_paths=self._cfg.deny_paths, protected_units=self._cfg.protected_units,
-                mandate_approver=_approve, cancel_event=cancel_event,
-            )
+            async with self._ws_locks.acquire(ws, readonly=ro):
+                res = await run_agent_task(
+                    prompt="\n\n".join(sections), workspace=ws, state_dir=self._cfg.state_dir,
+                    backend=self._cfg.backend, model=self._cfg.model, cli_bin=self._cfg.cli_bin,
+                    effort=eff, acp_oauth_file=self._cfg.acp_oauth_file,
+                    model_backend=self._get_shared_backend(eff),
+                    readonly=ro, stop_gate=use_gate, timeout_sec=self._cfg.timeout_sec,
+                    allow_network=net, enable_host_ops=host_ops,
+                    host_deny_paths=self._cfg.deny_paths, protected_units=self._cfg.protected_units,
+                    external_tools=self._external_tools,
+                    allowed_external_tools=topic.allowed_external_tools if topic is not None else None,
+                    max_review_rounds=rr,
+                    mandate_approver=_approve, cancel_event=cancel_event,
+                )
         except Exception as exc:
             return f"Agent run failed ({type(exc).__name__}): {_redact_token(str(exc), self._cfg.bot_token)}"
         elapsed = max(0.0, time.monotonic() - t0)
@@ -456,19 +604,23 @@ class TelegramChannelBot:
                 reply = await self._handle_command(cmd, tail, uid=uid, chat_id=chat_id, skey=skey)
                 await self._send_message(chat_id, reply, thread_id=thread_id)
                 return
-            async with self._get_lock(chat_id):
+            if background_text and self._approvals.has_active_task(skey):
+                busy = "A task is already running in this chat. Send /cancel to stop it."
+                await self._send_message(chat_id, busy, thread_id=thread_id)
+                return
+            async with self._get_lock(skey):
                 reply = await self._handle_command(cmd, tail, uid=uid, chat_id=chat_id, skey=skey)
                 await self._send_message(chat_id, reply, thread_id=thread_id)
             return
         async def _run_text(cancel_ev: asyncio.Event | None = None) -> None:
-            async with self._get_lock(chat_id):
+            async with self._get_lock(skey):
                 reply = await self._handle_text(
                     text, chat_id=chat_id, thread_id=thread_id, skey=skey, cancel_event=cancel_ev,
                 )
                 await self._send_message(chat_id, reply, thread_id=thread_id)
 
         if background_text:
-            if self._approvals.start_chat_task(chat_id, _run_text) is None:
+            if self._approvals.start_chat_task(skey, _run_text) is None:
                 busy = "A task is already running in this chat. Send /cancel to stop it."
                 await self._send_message(chat_id, busy, thread_id=thread_id)
             return
@@ -521,9 +673,10 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     for flag in ("--workspace", "--state-dir"):
         p.add_argument(flag, required=True)
     p.add_argument("--backend", default="cli-gemini", choices=tuple(sorted(VALID_BACKENDS)))
-    for flag in ("--model", "--cli-bin", "--acp-oauth-file"):
+    for flag in ("--model", "--cli-bin", "--acp-oauth-file", "--topics-config", "--external-tools-config"):
         p.add_argument(flag, default=None)
     p.add_argument("--effort", default=None, choices=tuple(sorted(VALID_EFFORTS)))
+    p.add_argument("--max-review-rounds", type=int, default=0)
     for flag in ("--readonly", "--no-stop-gate", "--enable-host-ops", "--allow-network"):
         p.add_argument(flag, action="store_true")
     p.add_argument("--deny-path", action="append", default=[])
@@ -554,6 +707,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             enable_host_ops=bool(args.enable_host_ops), allow_network=bool(args.allow_network),
             deny_paths=tuple(args.deny_path), protected_units=tuple(args.protected_unit),
             approval_timeout_sec=float(args.approval_timeout),
+            topics_config=_require_cli_path("--topics-config", args.topics_config) if args.topics_config else None,
+            external_tools_config=(
+                _require_cli_path("--external-tools-config", args.external_tools_config)
+                if args.external_tools_config
+                else None
+            ),
+            max_review_rounds=int(args.max_review_rounds),
         )
 
         async def _run() -> None:

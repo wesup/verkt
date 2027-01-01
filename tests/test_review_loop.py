@@ -1041,3 +1041,16 @@ async def test_replay_bench_validation_symlink_safety_and_cleanup(tmp_path: Path
     assert res[0]["hidden_tests_passed"] is True
     assert len(seen_tmp_roots) == 1
     assert not seen_tmp_roots[0].exists()
+
+
+def test_runner_build_grant_scales_budget_with_review_rounds(tmp_path: Path) -> None:
+    from verkt_plugins.runner import _build_grant
+
+    g0 = _build_grant("run-0", tmp_path, readonly=False, enable_host_ops=False, allow_network=False)
+    g2 = _build_grant(
+        "run-2", tmp_path, readonly=False, enable_host_ops=False, allow_network=False, max_review_rounds=2,
+    )
+    assert g0.budget_tokens_limit == 250_000
+    assert g0.budget_usd_limit == 1.0
+    assert g2.budget_tokens_limit == 750_000
+    assert g2.budget_usd_limit == 3.0

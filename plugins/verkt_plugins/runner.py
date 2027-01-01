@@ -11,7 +11,7 @@ import os
 import sys
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Collection, Sequence
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -69,6 +69,12 @@ from verkt.storage.stores import (
 )
 from verkt_plugins.backend_acp import VALID_EFFORTS, AcpPersistentBackend, EffortLevel, validate_effort
 from verkt_plugins.backend_cli import CliKind, CliSubscriptionBackend
+from verkt_plugins.external_tools import (
+    ExternalToolSpec,
+    build_external_tools_plugin,
+    compose_plugins,
+    load_external_tools_config,
+)
 from verkt_plugins.host_ops import build_host_ops_plugin
 from verkt_plugins.review_loop import execute_with_review, validate_max_review_rounds
 
@@ -306,18 +312,27 @@ def _build_mandate_provider(
 
 def _effective_system_prompt(
     system_prompt: str | None,
-    enable_host_ops: bool,
     plugin_catalog: Sequence[dict[str, Any]],
 ) -> str | None:
-    if system_prompt is not None or not enable_host_ops or not plugin_catalog:
+    if system_prompt is not None or not plugin_catalog:
         return system_prompt
-    names = ", ".join(str(e.get("tool_name", "")) for e in plugin_catalog if e.get("tool_name"))
-    return (
-        f"{_DEFAULT_SYSTEM_PROMPT} Host plugin 'host' is enabled via call_plugin_tool(plugin_id='host', "
-        f"tool_name=..., args=...): {names}. Use host.* tools (not sandboxed shell) for host OS diagnostics, "
-        "systemd units, files outside workspace, web fetch, or owner-approved host ops "
-        "(call tool_search(query='host') for exact arg schemas)."
-    )
+    parts = [_DEFAULT_SYSTEM_PROMPT]
+    host_names = [str(e["tool_name"]) for e in plugin_catalog if e.get("plugin_id") == "host" and e.get("tool_name")]
+    if host_names:
+        parts.append(
+            f"Host plugin 'host' is enabled via call_plugin_tool(plugin_id='host', tool_name=..., args=...): "
+            f"{', '.join(host_names)}. Use host.* tools (not sandboxed shell) for host OS diagnostics, "
+            "systemd units, files outside workspace, web fetch, or owner-approved host ops "
+            "(call tool_search(query='host') for exact arg schemas)."
+        )
+    ext_names = [str(e["tool_name"]) for e in plugin_catalog if e.get("plugin_id") == "ext" and e.get("tool_name")]
+    if ext_names:
+        parts.append(
+            f"External plugin 'ext' (Tier-3, requires OwnerMandate) is enabled via call_plugin_tool("
+            f"plugin_id='ext', tool_name=..., args=...): {', '.join(ext_names)} "
+            "(call tool_search(query='ext') for exact arg schemas)."
+        )
+    return " ".join(parts)
 
 
 async def _close_backend(backend: object) -> None:
@@ -329,13 +344,23 @@ async def _close_backend(backend: object) -> None:
 
 
 def _build_grant(
-    run_id: str, ws: Path, *, readonly: bool, enable_host_ops: bool, allow_network: bool,
+    run_id: str,
+    ws: Path,
+    *,
+    readonly: bool,
+    enable_host_ops: bool = False,
+    has_plugins: bool = False,
+    allow_network: bool,
+    max_review_rounds: int = 0,
 ) -> ExecutionGrant:
-    allowed = _ALLOWED_TOOLS | frozenset({"call_plugin_tool"}) if enable_host_ops else _ALLOWED_TOOLS
+    allowed = _ALLOWED_TOOLS | frozenset({"call_plugin_tool"}) if (enable_host_ops or has_plugins) else _ALLOWED_TOOLS
+    budget_multiplier = 1 + max(0, max_review_rounds)
     return ExecutionGrant(
         grant_id=f"run-{run_id[:8]}", workspace_root=str(ws),
         ro_paths=(str(ws),), rw_paths=() if readonly else (str(ws),),
         allowed_tools=allowed, allow_network=allow_network, require_verified_sandbox=True,
+        budget_tokens_limit=250_000 * budget_multiplier,
+        budget_usd_limit=1.00 * budget_multiplier,
     )
 
 
@@ -358,6 +383,9 @@ async def run_agent_task(
     enable_host_ops: bool = False,
     host_deny_paths: Sequence[str] = (),
     protected_units: Sequence[str] = (),
+    external_tools: Sequence[ExternalToolSpec] = (),
+    external_tools_config: str | Path | None = None,
+    allowed_external_tools: Collection[str] | None = None,
     mandate_approver: Callable[[ToolIntent, PolicyDecision], Awaitable[str | None]] | None = None,
     system_prompt: str | None = None,
     max_review_rounds: int = 0,
@@ -396,17 +424,32 @@ async def run_agent_task(
 
         plugin_catalog: list[dict[str, Any]] = []
         plugin_invoker: PluginInvoker | None = None
+        effective_deny = (*host_deny_paths, str(st_dir))
+        plugins_to_compose: list[tuple[str, list[dict[str, Any]], PluginInvoker]] = []
         if enable_host_ops:
-            effective_deny = (*host_deny_paths, str(st_dir))
-            plugin_catalog, plugin_invoker = build_host_ops_plugin(
+            host_cat, host_inv = build_host_ops_plugin(
                 readonly=readonly,
                 allow_network=allow_network,
                 deny_paths=effective_deny,
                 protected_units=protected_units,
             )
+            plugins_to_compose.append(("host", host_cat, host_inv))
+        ext_specs = list(external_tools)
+        if external_tools_config is not None:
+            ext_specs.extend(load_external_tools_config(Path(external_tools_config), deny_paths=effective_deny))
+        if ext_specs:
+            ext_cat, ext_inv = build_external_tools_plugin(
+                ext_specs,
+                deny_paths=effective_deny,
+                allowed_names=allowed_external_tools,
+            )
+            if ext_cat:
+                plugins_to_compose.append(("ext", ext_cat, ext_inv))
+        if plugins_to_compose:
+            plugin_catalog, plugin_invoker = compose_plugins(plugins_to_compose)
 
         mandate_provider = _build_mandate_provider(owner_secret, mandate_approver)
-        eff_prompt = _effective_system_prompt(system_prompt, enable_host_ops, plugin_catalog)
+        eff_prompt = _effective_system_prompt(system_prompt, plugin_catalog)
 
         db = SqliteEngine(st_dir / "verkt.db")
         await db.migrate()
@@ -434,7 +477,12 @@ async def run_agent_task(
         )
         run_id = str(uuid.uuid4())
         grant = _build_grant(
-            run_id, ws, readonly=readonly, enable_host_ops=enable_host_ops, allow_network=allow_network,
+            run_id,
+            ws,
+            readonly=readonly,
+            has_plugins=bool(plugin_catalog),
+            allow_network=allow_network,
+            max_review_rounds=validated_review_rounds,
         )
         req = RunRequest(
             session_id=f"cli-{run_id[:8]}", lane_key=f"cli:{ws}", prompt=prompt,
@@ -490,6 +538,7 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     p.add_argument("--readonly", action="store_true", help="Restrict workspace grant to read-only.")
     p.add_argument("--allow-network", action="store_true", help="Allow network access (default False).")
     p.add_argument("--enable-host-ops", action="store_true", help="Enable Sovereign Host Ops plugin (default False).")
+    p.add_argument("--external-tools-config", default=None, help="Optional SkillGuard-guarded external tools JSON.")
     p.add_argument("--stop-gate", action="store_true", default=None, help="Force AST stop-gate verification.")
     p.add_argument("--review", action="store_true", help="Enable adversarial RO review loop (default 2 rounds).")
     p.add_argument("--max-review-rounds", type=int, default=None, help="Max adversarial review rounds (0..5).")
@@ -517,6 +566,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 timeout_sec=float(args.timeout),
                 allow_network=bool(args.allow_network),
                 enable_host_ops=bool(args.enable_host_ops),
+                external_tools_config=args.external_tools_config,
                 max_review_rounds=review_rounds,
             ),
         )
