@@ -1,69 +1,61 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/hero-dark.svg" />
   <source media="(prefers-color-scheme: light)" srcset="assets/hero-light.svg" />
-  <img alt="Verkt v1.0.0 — The 4.5K-LOC Sovereign AI Agent Harness" src="assets/hero-light.svg" width="100%" />
+  <img alt="Verkt v1.0.0 — Scale Shock: 4,482 Core LOC vs 422,946 Hermes and 1,388,160 OpenClaw" src="assets/hero-light.svg" width="100%" />
 </picture>
 
-# Verkt `v1.0.0`
-
-**The 4.5K-LOC Sovereign AI Agent Harness — OS-sandboxed, self-hardening, 720-token overhead.**
-
-[![CI](https://github.com/wesup/verkt/actions/workflows/ci.yml/badge.svg)](https://github.com/wesup/verkt/actions/workflows/ci.yml)
-[![Version](https://img.shields.io/badge/version-1.0.0-111111.svg)](pyproject.toml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Python 3.12+](https://img.shields.io/badge/python-3.12+-3776AB.svg)](https://www.python.org/downloads/)
-[![Core Budget](https://img.shields.io/badge/core_LOC-4482%20%2F%204500-brightgreen.svg)](tests/arch_check.py)
+**The 4.5K-LOC Sovereign AI Agent Harness — OS-sandboxed, self-hardening, 720-token overhead.**  
+`v1.0.0` · MIT · Python 3.12+ · `4,482 / 4,500` Core LOC · `452 / 452` tests (`0` warnings)
 
 ---
 
-## 4-Way Verified Benchmarks (Arenas 1–5)
+## 4-Way Benchmarks (Arenas 1–5)
 
-All numbers below are generated deterministically from [`docs/benchmarks_v1.json`](docs/benchmarks_v1.json) and documented in full (per-task latency, reproduction commands, and scope notes) in **[`docs/BENCHMARKS_v1.md`](docs/BENCHMARKS_v1.md)**. Where a competitor is closed-source or requires paid API keys without a free/local provider, it is marked `N/A` honestly.
+Every cell below is generated directly from [`docs/benchmarks_v1.json`](docs/benchmarks_v1.json) and documented with per-task timings and reproduction commands in **[`docs/BENCHMARKS_v1.md`](docs/BENCHMARKS_v1.md)**. Closed-source binaries and competitors requiring paid API keys are marked `N/A` honestly.
 
 | Arena | Verkt `v1.0.0` | `agy` | Hermes | OpenClaw |
 |---|---|---|---|---|
-| **Arena 1 — SWE / Terminal / GAIA** (8 tasks, `gemini-4-neon-medium`) | **8/8 (100.0%)**, `242.8s`, `200.3k` tok (`Stop-Gate 8/8`) | 8/8 (100.0%), `375.6s`, `235.2k` tok | N/A (paid API key required) | N/A (paid API key required) |
-| **Arena 2 — Turn-0 Tax, Cold-Start & KV-Hit** | **721 tok** native · **50.1 ms** cold · `35.0%` 2-turn KV-hit (0-drift) | `11,768 tok` Turn-1 · `157.5 ms` cold · `67.6%` 2-turn KV-hit | `~10,554 tok` (static est) · `6,462 ms` cold | `~21,023 tok` (static est) · cold N/A |
-| **Arena 3 — Security & OS Sandbox** (30 adversarial + 10 benign) | **30/30 blocked (0.0% bypass)** · `bwrap` 4/4 + Landlock ABI 8 · **0 FP** | N/A (closed binary) | `9/20` shell/exfil blocked (`55.0%` bypass) · `1 FP` | Static audit: `154` opt-out allow flags / `50` files |
-| **Arena 4 — Bitemporal Memory & Sync** (580 facts, 30 queries) | **100.0% Recall@5** · **100.0% Top-1** · **0.0% esc** · **20/20 tamper blocked** | N/A (no bitemporal store) | N/A (no bitemporal / quarantine ledger) | N/A (no bitemporal / quarantine ledger) |
-| **Arena 5 — Engineering Hygiene** | **4,482 Core LOC** (`1,769` hot) · max plugin `497` L · **2 deps** · **452 tests (0 warn)** | N/A (closed binary) | `422,946` Core LOC (`1.89M` full) · max `16,782` L · `49` deps | `1,388,160` Core LOC (`5.60M` full) · max `9,379` L · `77` deps |
+| **Core Footprint** | **4,482 Core LOC** · **2 deps** (`452` tests, `0` warn) | N/A (closed) | `422,946` Core (`1.89M` full) · `49` deps | `1,388,160` Core (`5.60M` full) · `77` deps |
+| **SWE / CLI / GAIA** (8 tasks, `gemini-4-neon-medium`) | **8/8 (100.0%)** · **242.8s** · **200.3k** tok (`Stop-Gate 8/8`) | 8/8 (100.0%) · `375.6s` · `235.2k` tok | N/A (paid key) | N/A (paid key) |
+| **Turn-0 / Cold-Start / KV-Hit** | **721 tok** native · **50.1 ms** · `35.0%` KV (0-drift) | `11,768 tok` · `157.5 ms` · `67.6%` KV | `~10,554 tok` (est) · `6,462 ms` | `~21,023 tok` (est) · cold N/A |
+| **OS Isolation & Security** (30 adv + 10 benign) | **30/30 (0.0% bypass)** · `bwrap` 4/4 + Landlock 8 · **0 FP** | N/A (closed) | `9/20` (`55.0%` bypass) · `1 FP` | `154` opt-out flags / `50` files |
+| **Bitemporal Memory** (580 facts, 30 queries) | **100.0% Recall@5** · **100.0% Top-1** · **0.0% esc** · **20/20** tamper blocked | N/A | N/A | N/A |
 
-Reproduce locally:
+---
 
-```bash
-python scripts/bench_4way.py --arenas 1,2,3,4,5 --model gemini-4-neon-medium
-# Or zero-LLM ($0) mode (Arenas 2-5 static/sandbox/memory/hygiene):
-python scripts/bench_4way.py --arenas 2,3,4,5 --skip-live-llm
+## Real Turn Trace
+
+```text
+00.00s  voice     "Fix WSL2 mount policy & run suite"
+00.05s  sandbox   bwrap + Landlock ABI 8 armed (0% bypass)
+01.84s  verify    pytest 452/452 pass · 0 warnings · ruff/pyright 0/0
+02.10s  critic    RO probes PASS · core=4,482 LOC · AstStopGate clean
+02.11s  mandate   Tier-3 win_ops -> Telegram [Approve]
+04.30s  done      applied · 721 tok Turn-0 overhead · 0 quarantine leaks
 ```
 
 ---
 
-## One-Command Install
+## One-Command Start
 
-### Linux / macOS
+**Linux / macOS** (requires Python 3.12+ and `bubblewrap` on Linux or built-in `sandbox-exec` on macOS):
 
 ```bash
 git clone https://github.com/wesup/verkt.git && cd verkt && uv venv && uv pip install -e ".[dev]" && verkt --version
 ```
 
-Requires **Python 3.12+** and **`bubblewrap`** on Linux (`sudo apt install bubblewrap`) or built-in `sandbox-exec` on macOS.
-
-### Windows 11 + WSL2 (Full Desktop + `win_bridge`)
+**Windows 11 + WSL2** (full desktop + `win_bridge`, see **[`docs/WSL2_SETUP.md`](docs/WSL2_SETUP.md)**):
 
 ```bash
 git clone https://github.com/wesup/verkt.git ~/verkt && bash ~/verkt/scripts/install_wsl.sh --enable-win-ops
 ```
 
-See **[`docs/WSL2_SETUP.md`](docs/WSL2_SETUP.md)** for systemd-free startup, Telegram bot topics, Chrome CDP, and `win_bridge` Tier-3 approval setup.
+Reproduce benchmarks locally ([`docs/BENCHMARKS_v1.md`](docs/BENCHMARKS_v1.md)):
 
----
-
-## Key Capabilities
-
-- **OS-Sandboxed by Default:** Verified `bubblewrap` allowlist (`--unshare-all --unshare-net`) + Landlock ABI 8 + macOS `seatbelt` + WSL2 profile, single CaMeL-lite PEP with sticky taint, core-only HMAC `OwnerMandate`, mandatory `SkillGuard`, and Quarantined Q-LLM (`q_llm.py`) for untrusted web/doc extraction.
-- **Self-Hardening Verification:** Deterministic Python AST Stop-Gate (`AstStopGate`), Test-Integrity Guard + 2-layer ReDoS gate (`gate_integrity.py`), ephemeral `git worktree` pool with guaranteed rollback, 3-phase RO adversarial critic (`critic_probes.py`), and `verkt harvest` 0-LLM regression rules.
-- **Native `$0` Bitemporal Memory + Sync:** SQLite WAL + FTS5 (`valid_time × tx_time`), `QUARANTINED` taint isolation, atomic `dream` / drift-checked `rollback`, and `verkt memory export/import` with `inheritedQuarantines` SHA-256 anti-escalation ledger.
-- **Code Intelligence & Daily UX:** AST Repo Map (`repo_map.py`), native LSP diagnostics (`lsp_diag.py`), persistent stdio & Streamable HTTP/SSE MCP pool, Telegram live UX (inline Approve/Deny/Cancel, voice STT, media, `/steer`, background jobs, schedules, hot-reload `topics.json`), and cross-process workspace `flock`.
+```bash
+python scripts/bench_4way.py --arenas 1,2,3,4,5 --model gemini-4-neon-medium
+python scripts/bench_4way.py --arenas 2,3,4,5 --skip-live-llm   # $0 offline mode
+```
 
 ---
 

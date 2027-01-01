@@ -229,4 +229,4 @@ def test_v100_artifacts_and_metric_parity() -> None:
         assert "url(http" not in raw_svg.lower() and "file://" not in raw_svg.lower()
         assert v_loc_fmt in raw_svg, f"{svg_path.name} missing Core LOC {v_loc_fmt}"
         assert str(v_t0) in raw_svg, f"{svg_path.name} missing Turn-0 {v_t0}"
-        assert "720-token overhead." in raw_svg
+        assert "310× smaller core" in raw_svg and "1,249× smaller full" in raw_svg
