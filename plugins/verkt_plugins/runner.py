@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from verkt.aci.code_exec import CodeExecRunner
-from verkt.aci.primitives import AciPrimitives
+from verkt.aci.primitives import AciPrimitives, PluginInvoker
 from verkt.aci.stop_gate import AstStopGate
 from verkt.domain.models import (
     ContentBlock,
@@ -44,7 +44,7 @@ from verkt.storage.stores import (
     SqliteToolIntentStore,
 )
 from verkt_plugins.backend_acp import VALID_EFFORTS, EffortLevel, validate_effort
-from verkt_plugins.external_tools import ExternalToolSpec
+from verkt_plugins.external_tools import ExternalToolSpec, compose_plugins
 from verkt_plugins.fallback_cooldown import PurposeModelRouter, SqliteCircuitBreaker
 from verkt_plugins.kv_economics import (
     IterationBudgetController,
@@ -52,14 +52,12 @@ from verkt_plugins.kv_economics import (
     ProviderPrefixGuard,
     summarize_timeout_recovery,
 )
+from verkt_plugins.lsp_diag import build_lsp_diag_plugin
 from verkt_plugins.observability import JsonlSpanTracer
+from verkt_plugins.repo_map import build_repo_map_plugin
 from verkt_plugins.review_loop import execute_with_review, validate_max_review_rounds
-from verkt_plugins.runner_adapters import (
-    VALID_BACKENDS as VALID_BACKENDS,
-)
-from verkt_plugins.runner_adapters import (
-    BackendName as BackendName,
-)
+from verkt_plugins.runner_adapters import VALID_BACKENDS as VALID_BACKENDS
+from verkt_plugins.runner_adapters import BackendName as BackendName
 from verkt_plugins.runner_adapters import (
     RunnerContextAdapter,
     RunnerToolAdapter,
@@ -73,6 +71,7 @@ from verkt_plugins.runner_adapters import (
 )
 from verkt_plugins.sandbox_platforms import select_platform_sandbox
 from verkt_plugins.scout_subagent import ScoutSubagentRunner
+from verkt_plugins.workspace_lock import AsyncWorkspaceFlock, WorkspaceLockTimeoutError
 from verkt_plugins.worktree_pool import EphemeralWorktreePool, WorktreeLease
 
 # Legacy private re-exports for tests and sibling plugins
@@ -86,84 +85,60 @@ _close_backend = close_backend
 _build_grant = build_grant
 
 
-async def recover_timeout_summary(
-    db: SqliteEngine,
-    *,
-    run_id: str,
-    reason: str = "timeout",
-) -> str:
+async def recover_timeout_summary(db: SqliteEngine, *, run_id: str, reason: str = "timeout") -> str:
     """Build deterministic 0-LLM recovery summary from SQLite turns for a timed-out/cancelled run."""
-    rows = await db.run_read(
-        lambda conn: [
-            dict(r)
-            for r in conn.execute(
-                "SELECT role, content_json FROM turns WHERE run_id = ? ORDER BY seq ASC",
-                (run_id,),
-            ).fetchall()
-        ],
-    )
+    sql = "SELECT role, content_json FROM turns WHERE run_id = ? ORDER BY seq ASC"
+    rows = await db.run_read(lambda conn: [dict(r) for r in conn.execute(sql, (run_id,)).fetchall()])
     return summarize_timeout_recovery(rows, run_id=run_id, reason=reason)
+
+
+def _fail_result(
+    error_code: str, error_detail: str, *, final_text: str = "", total_tokens: int = 0, cost_usd: float = 0.0,
+) -> dict[str, Any]:
+    return {
+        "status": RunPhase.FAILED.value, "final_text": final_text, "total_tokens": total_tokens,
+        "cost_usd": cost_usd, "stop_gate_passed": False, "review_rounds": 0, "review_verdict": "SKIPPED",
+        "review_findings": [], "error_code": error_code, "error_detail": error_detail,
+    }
 
 
 def _should_recover_summary(phase: RunPhase, error_code: str | None, error_detail: str | None, text: str) -> bool:
     if text.strip() or phase not in (RunPhase.CANCELLED, RunPhase.FAILED):
         return False
-    code = (error_code or "").upper()
-    detail = (error_detail or "").lower()
-    return (
-        code in ("CANCELLED", "TIMEOUT", "TIMEOUTERROR")
-        or "timeout" in detail
-        or "timed out" in detail
-        or "timeouterror" in detail
+    code, detail = (error_code or "").upper(), (error_detail or "").lower()
+    return code in ("CANCELLED", "TIMEOUT", "TIMEOUTERROR") or any(
+        tok in detail for tok in ("timeout", "timed out", "timeouterror")
     )
 
 
 async def run_agent_task(
     *,
-    workspace: str | Path,
-    prompt: str,
-    state_dir: str | Path | None = None,
-    backend: BackendName = "openai",
-    model: str | None = None,
-    cli_bin: str | None = None,
-    effort: EffortLevel | None = None,
-    acp_oauth_file: str | Path | None = None,
+    workspace: str | Path, prompt: str, state_dir: str | Path | None = None,
+    backend: BackendName = "openai", model: str | None = None, cli_bin: str | None = None,
+    effort: EffortLevel | None = None, acp_oauth_file: str | Path | None = None,
     model_backend: ModelBackend | None = None,
-    reviewer_backend: BackendName | None = None,
-    reviewer_model: str | None = None,
-    reviewer_effort: EffortLevel | None = None,
-    reviewer_model_backend: ModelBackend | None = None,
+    reviewer_backend: BackendName | None = None, reviewer_model: str | None = None,
+    reviewer_effort: EffortLevel | None = None, reviewer_model_backend: ModelBackend | None = None,
     fallback_backends: Sequence[tuple[str, ModelBackend]] = (),
-    readonly: bool = False,
-    stop_gate: bool | None = None,
-    timeout_sec: float = 120.0,
-    max_context_tokens: int = 128_000,
-    allow_network: bool = False,
-    enable_host_ops: bool = False,
-    enable_win_ops: bool = False,
-    host_deny_paths: Sequence[str] = (),
-    protected_units: Sequence[str] = (),
-    external_tools: Sequence[ExternalToolSpec] = (),
-    external_tools_config: str | Path | None = None,
+    readonly: bool = False, stop_gate: bool | None = None, timeout_sec: float = 120.0,
+    max_context_tokens: int = 128_000, allow_network: bool = False,
+    enable_host_ops: bool = False, enable_win_ops: bool = False,
+    host_deny_paths: Sequence[str] = (), protected_units: Sequence[str] = (),
+    external_tools: Sequence[ExternalToolSpec] = (), external_tools_config: str | Path | None = None,
     allowed_external_tools: Collection[str] | None = None,
     mandate_approver: Callable[[ToolIntent, PolicyDecision], Awaitable[str | None]] | None = None,
-    system_prompt: str | None = None,
-    max_review_rounds: int = 0,
-    use_worktree: bool = False,
-    enable_scout: bool = False,
-    enable_critic_probes: bool = False,
-    cache_ttl_sec: float = 300.0,
-    span_log: str | Path | None = None,
-    cancel_event: asyncio.Event | None = None,
-    control: TurnControl | None = None,
-    content_blocks: Sequence[ContentBlock] = (),
-    db: SqliteEngine | None = None,
-    session_id: str | None = None,
-    lane_key: str | None = None,
+    system_prompt: str | None = None, max_review_rounds: int = 0, use_worktree: bool = False,
+    enable_scout: bool = False, enable_critic_probes: bool = False, cache_ttl_sec: float = 300.0,
+    span_log: str | Path | None = None, cancel_event: asyncio.Event | None = None,
+    control: TurnControl | None = None, content_blocks: Sequence[ContentBlock] = (),
+    db: SqliteEngine | None = None, session_id: str | None = None, lane_key: str | None = None,
+    enable_repo_map: bool = True, enable_lsp: bool = True,
+    lock_workspace: bool = True, workspace_lock_timeout_sec: float = 10.0,
 ) -> dict[str, Any]:
-    """Assemble full KernelEngine + OS sandbox + SQLite WAL + Wave C plugins and run a task."""
+    """Assemble full KernelEngine + OS sandbox + SQLite WAL + Wave C/E plugins and run a task."""
     require_pos_finite_float("timeout_sec", timeout_sec)
     require_pos_finite_float("cache_ttl_sec", cache_ttl_sec)
+    require_pos_finite_float("workspace_lock_timeout_sec", workspace_lock_timeout_sec)
     validated_review_rounds = validate_max_review_rounds(max_review_rounds)
     if control is not None and not isinstance(cast(object, control), TurnControl):
         raise TypeError("control must be TurnControl or None")
@@ -221,6 +196,7 @@ async def run_agent_task(
     active_db: SqliteEngine | None = db
     wt_pool: EphemeralWorktreePool | None = None
     wt_lease: WorktreeLease | None = None
+    ws_lock: AsyncWorkspaceFlock | None = None
     plugin_closers: list[Callable[[], Awaitable[None]]] = []
     tracer = JsonlSpanTracer(span_log) if span_log is not None else None
     try:
@@ -233,7 +209,6 @@ async def run_agent_task(
         )
 
         mandate_provider = _build_mandate_provider(owner_secret, mandate_approver)
-        eff_prompt = _effective_system_prompt(system_prompt, plugin_catalog)
 
         if owns_db:
             active_db = SqliteEngine(st_dir / "verkt.db")
@@ -246,6 +221,14 @@ async def run_agent_task(
             await recover_all_orphaned_runs(sessions, intents, leases)
 
         run_id = str(uuid.uuid4())
+        if lock_workspace and not use_worktree:
+            ws_lock = AsyncWorkspaceFlock(
+                ws, lock_dir=st_dir / "locks", run_id=run_id, timeout_sec=workspace_lock_timeout_sec,
+            )
+            try:
+                await ws_lock.acquire()
+            except WorkspaceLockTimeoutError as exc:
+                return _fail_result("WORKSPACE_LOCKED", str(exc))
         active_ws = ws
         extra_ro: tuple[str, ...] = ()
         if use_worktree:
@@ -259,6 +242,24 @@ async def run_agent_task(
 
         active_session_id = session_id.strip() if session_id is not None else f"cli-{run_id[:8]}"
         artifact_store = SqliteArtifactStore(active_db, st_dir / "blobs")
+        if enable_repo_map or enable_lsp:
+            to_compose: list[tuple[str, list[dict[str, Any]], PluginInvoker]] = []
+            if plugin_catalog and plugin_invoker is not None:
+                by_pid: dict[str, list[dict[str, Any]]] = {}
+                for entry in plugin_catalog:
+                    by_pid.setdefault(str(entry["plugin_id"]), []).append(entry)
+                to_compose.extend((pid, entries, plugin_invoker) for pid, entries in by_pid.items())
+            if enable_repo_map:
+                rm_cat, rm_inv = build_repo_map_plugin(active_ws)
+                to_compose.append(("repo", rm_cat, rm_inv))
+            if enable_lsp:
+                lsp_cat, lsp_inv = build_lsp_diag_plugin(
+                    active_ws, artifact_store=artifact_store, session_id=active_session_id, run_id=run_id,
+                )
+                plugin_closers.append(lsp_inv.aclose)
+                to_compose.append(("lsp", lsp_cat, lsp_inv))
+            plugin_catalog, plugin_invoker = compose_plugins(to_compose)
+        eff_prompt = _effective_system_prompt(system_prompt, plugin_catalog)
 
         async def _read_artifact(artifact_id: str, offset: int, limit: int) -> tuple[int, str]:
             res = await artifact_store.read_redacted(
@@ -342,18 +343,11 @@ async def run_agent_task(
             except TimeoutError as exc:
                 rec_text = await recover_timeout_summary(active_db, run_id=run_id, reason="timeout")
                 budget = await sessions.get_run_budget(run_id)
-                return {
-                    "status": RunPhase.FAILED.value,
-                    "final_text": rec_text,
-                    "total_tokens": budget.tokens_spent if budget is not None else 0,
-                    "cost_usd": budget.usd_spent if budget is not None else 0.0,
-                    "stop_gate_passed": False,
-                    "review_rounds": 0,
-                    "review_verdict": "SKIPPED",
-                    "review_findings": [],
-                    "error_code": "TIMEOUT",
-                    "error_detail": str(exc) or "Task timed out",
-                }
+                return _fail_result(
+                    "TIMEOUT", str(exc) or "Task timed out", final_text=rec_text,
+                    total_tokens=budget.tokens_spent if budget is not None else 0,
+                    cost_usd=budget.usd_spent if budget is not None else 0.0,
+                )
 
         final_text = result.final_output
         if _should_recover_summary(result.phase, result.error_code, result.error_detail, final_text):
@@ -379,6 +373,9 @@ async def run_agent_task(
         for close_cb in plugin_closers:
             with contextlib.suppress(Exception):
                 await close_cb()
+        if ws_lock is not None:
+            with contextlib.suppress(Exception):
+                ws_lock.release()
         if wt_pool is not None and wt_lease is not None:
             with contextlib.suppress(Exception):
                 await wt_pool.cleanup(wt_lease)
@@ -445,11 +442,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             ),
         )
     except Exception as exc:
-        err_payload: dict[str, Any] = {
-            "status": "FAILED", "final_text": "", "total_tokens": 0, "cost_usd": 0.0,
-            "stop_gate_passed": False, "review_rounds": 0, "review_verdict": "SKIPPED",
-            "review_findings": [], "error_code": type(exc).__name__, "error_detail": str(exc),
-        }
+        err_payload = _fail_result(type(exc).__name__, str(exc))
         sys.stdout.write(json.dumps(err_payload, ensure_ascii=False) + "\n")
         sys.stdout.flush()
         return 1

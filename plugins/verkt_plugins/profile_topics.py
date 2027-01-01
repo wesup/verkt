@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import logging
 import os
 import re
+import stat
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -40,6 +43,7 @@ from verkt_plugins.workspace_locks import (
 __all__ = [
     "SessionKey",
     "TopicProfile",
+    "TopicsHotReloader",
     "TopicsRegistry",
     "WorkspaceLockManager",
     "_check_no_symlink_components",
@@ -53,6 +57,7 @@ __all__ = [
 
 SessionKey = tuple[int, int | None]
 
+_LOG = logging.getLogger(__name__)
 _TOPIC_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _FORBIDDEN_WORKSPACES = frozenset(Path(p) for p in ("/", "/etc", "/proc", "/sys", "/dev", "/boot", "/usr", "/var"))
 _MAX_CONFIG_BYTES = 1_048_576
@@ -273,18 +278,17 @@ def _parse_topic_entry(
     return prof
 
 
-def load_topics_config(
+def _read_topics_bytes(
     path: Path,
     *,
-    state_dir: Path,
     deny_paths: Sequence[str] = (),
-) -> TopicsRegistry:
-    """Fail-closed loader for topics JSON config (O_NOFOLLOW, regular file, strict schema)."""
+) -> tuple[bytes, int, int]:
     cfg_path = _lex_path(path)
     if is_secret_path(str(cfg_path), "/") or is_denied_host_path(str(cfg_path), deny_paths):
         raise PermissionError(f"Denied topics config path: {cfg_path}")
     fd = _open_regular_nofollow(cfg_path)
     try:
+        fst = os.fstat(fd)
         chunks: list[bytes] = []
         rem = _MAX_CONFIG_BYTES + 1
         while rem > 0 and (chunk := os.read(fd, min(65536, rem))):
@@ -295,6 +299,15 @@ def load_topics_config(
     raw_bytes = b"".join(chunks)
     if len(raw_bytes) > _MAX_CONFIG_BYTES:
         raise ValueError(f"Topics config exceeds max size ({_MAX_CONFIG_BYTES} bytes)")
+    return raw_bytes, fst.st_mtime_ns, fst.st_size
+
+
+def _parse_topics_bytes(
+    raw_bytes: bytes,
+    *,
+    state_dir: Path,
+    deny_paths: Sequence[str] = (),
+) -> TopicsRegistry:
     try:
         data: object = json.loads(raw_bytes.decode("utf-8"), object_pairs_hook=_reject_duplicate_json_keys)
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -309,6 +322,97 @@ def load_topics_config(
     raw_topics = cast(list[object], root["topics"])
     profiles = [_parse_topic_entry(item, state_dir=st, deny_paths=deny_paths) for item in raw_topics]
     return TopicsRegistry(profiles)
+
+
+def load_topics_config(
+    path: Path,
+    *,
+    state_dir: Path,
+    deny_paths: Sequence[str] = (),
+) -> TopicsRegistry:
+    """Fail-closed loader for topics JSON config (O_NOFOLLOW, regular file, strict schema)."""
+    raw_bytes, _, _ = _read_topics_bytes(path, deny_paths=deny_paths)
+    return _parse_topics_bytes(raw_bytes, state_dir=state_dir, deny_paths=deny_paths)
+
+
+class TopicsHotReloader:
+    """Fail-closed hot-reloader for topics.json tracking (mtime_ns, size, sha256)."""
+
+    def __init__(
+        self,
+        path: Path,
+        initial: TopicsRegistry | None = None,
+        *,
+        state_dir: Path,
+        deny_paths: Sequence[str] = (),
+    ) -> None:
+        self._path = _lex_path(path)
+        self._state_dir = norm_path(str(state_dir))
+        self._deny_paths = tuple(deny_paths)
+        self._mtime_ns: int | None = None
+        self._size: int | None = None
+        self._sha256: str | None = None
+        self._last_error: str | None = None
+        self._reload_count = 0
+        if initial is not None:
+            if not isinstance(cast(object, initial), TopicsRegistry):
+                raise TypeError(f"initial must be TopicsRegistry or None, got {type(initial).__name__}")
+            self._current = initial
+            try:
+                raw_bytes, mtime_ns, size = _read_topics_bytes(self._path, deny_paths=self._deny_paths)
+                self._mtime_ns, self._size = mtime_ns, size
+                self._sha256 = hashlib.sha256(raw_bytes).hexdigest()
+            except (OSError, PermissionError, ValueError) as exc:
+                _LOG.debug("topics initial seed skipped for %s: %s", self._path, exc)
+        else:
+            raw_bytes, mtime_ns, size = _read_topics_bytes(self._path, deny_paths=self._deny_paths)
+            self._current = _parse_topics_bytes(raw_bytes, state_dir=self._state_dir, deny_paths=self._deny_paths)
+            self._mtime_ns, self._size = mtime_ns, size
+            self._sha256 = hashlib.sha256(raw_bytes).hexdigest()
+
+    @property
+    def current(self) -> TopicsRegistry:
+        return self._current
+
+    @property
+    def last_error(self) -> str | None:
+        return self._last_error
+
+    @property
+    def reload_count(self) -> int:
+        return self._reload_count
+
+    @property
+    def last_sha256(self) -> str | None:
+        return self._sha256
+
+    def maybe_reload(self) -> tuple[TopicsRegistry, bool]:
+        """Check file metadata/hash and atomically swap registry; fail-closed on any error."""
+        try:
+            st = os.lstat(self._path)
+            if stat.S_ISLNK(st.st_mode):
+                raise PermissionError(f"Refusing to follow symlink: {self._path}")
+            if not stat.S_ISREG(st.st_mode):
+                raise PermissionError(f"Refusing to open non-regular file: {self._path}")
+            if self._mtime_ns is not None and st.st_mtime_ns == self._mtime_ns and st.st_size == self._size:
+                return (self._current, False)
+            raw_bytes, mtime_ns, size = _read_topics_bytes(self._path, deny_paths=self._deny_paths)
+            digest = hashlib.sha256(raw_bytes).hexdigest()
+            if self._sha256 is not None and digest == self._sha256:
+                self._mtime_ns, self._size = mtime_ns, size
+                self._last_error = None
+                return (self._current, False)
+            new_cfg = _parse_topics_bytes(raw_bytes, state_dir=self._state_dir, deny_paths=self._deny_paths)
+            self._current = new_cfg
+            self._mtime_ns, self._size, self._sha256 = mtime_ns, size, digest
+            self._last_error = None
+            self._reload_count += 1
+            return (new_cfg, True)
+        except Exception as exc:
+            msg = f"{type(exc).__name__}: {exc}"[:500]
+            self._last_error = msg
+            _LOG.warning("topics hot-reload failed for %s: %s", self._path, msg)
+            return (self._current, False)
 
 
 def build_topic_context_sections(

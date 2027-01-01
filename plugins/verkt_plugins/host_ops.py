@@ -25,6 +25,7 @@ import httpx
 from verkt.aci.primitives import PluginInvoker
 from verkt.security.pep import is_secret_path
 from verkt.security.sanitizer import clean_cut_redact
+from verkt_plugins.q_llm import QuarantinedLlmRunner, format_for_p_llm, quarantine_untrusted_text
 from verkt_plugins.web_extract import html_to_markdown
 
 _PLUGIN_ID = "host"
@@ -247,10 +248,14 @@ async def _resolve_and_pin_ip(host: str, port: int) -> str:
 
 
 async def _web_fetch(
-    url: str, *, raw: bool = False, _transport: httpx.AsyncBaseTransport | None = None,
+    url: str, *, raw: bool = False, quarantine: bool = False,
+    q_llm_runner: QuarantinedLlmRunner | None = None,
+    _transport: httpx.AsyncBaseTransport | None = None,
 ) -> tuple[int, str]:
     if type(raw) is not bool:
         return 1, "raw must be a boolean"
+    if type(quarantine) is not bool:
+        return 1, "quarantine must be a boolean"
     if not isinstance(cast(object, url), str) or not url.strip() or any(c.isspace() for c in url) or "\x00" in url:
         return 1, "Invalid URL"
     cur_url = url.strip()
@@ -290,6 +295,9 @@ async def _web_fetch(
                     ctype = resp.headers.get("content-type", "").lower()
                     if not raw and ("text/html" in ctype or "application/xhtml" in ctype):
                         body = html_to_markdown(body, base_url=cur_url)
+                    if quarantine or (q_llm_runner is not None and not raw):
+                        q_res = await quarantine_untrusted_text(body, runner=q_llm_runner, source_ref=cur_url)
+                        return 0, _redact(f"HTTP {resp.status_code}\n{format_for_p_llm(q_res)}")
                     return 0, _redact(f"HTTP {resp.status_code}\n{body}")
             except httpx.HTTPError as exc:
                 return 1, f"HTTP error: {exc}"
@@ -313,6 +321,7 @@ def build_host_ops_plugin(
     *, readonly: bool = False, allow_network: bool = False,
     deny_paths: Sequence[str] = (), protected_units: Sequence[str] = (),
     has_systemd: Callable[[], bool] | None = None,
+    q_llm_runner: QuarantinedLlmRunner | None = None,
 ) -> tuple[list[dict[str, Any]], PluginInvoker]:
     """Build Sovereign Host Ops tool catalog and async PluginInvoker."""
     deny_t, prot_t = tuple(deny_paths), tuple(protected_units)
@@ -325,7 +334,8 @@ def build_host_ops_plugin(
     ]
     if allow_network:
         catalog.append(_cat(
-            "host.web_fetch", "SSRF-safe HTTP(S) GET with pinned IP & HTML->MD.", "RO", {"url": "str", "raw": "bool"},
+            "host.web_fetch", "SSRF-safe HTTP(S) GET with pinned IP & HTML->MD.", "RO",
+            {"url": "str", "raw": "bool", "quarantine": "bool"},
         ))
     if not readonly:
         catalog.extend([
@@ -381,10 +391,14 @@ def build_host_ops_plugin(
         if tool_name == "host.web_fetch":
             if not allow_network:
                 return 1, "Network access is disabled"
-            raw_flag = args.get("raw", False)
+            raw_flag, q_flag = args.get("raw", False), args.get("quarantine", False)
             if type(raw_flag) is not bool:
                 return 1, "raw must be a boolean"
-            return await _web_fetch(str(args.get("url", "")), raw=raw_flag)
+            if type(q_flag) is not bool:
+                return 1, "quarantine must be a boolean"
+            return await _web_fetch(
+                str(args.get("url", "")), raw=raw_flag, quarantine=q_flag, q_llm_runner=q_llm_runner,
+            )
         if readonly:
             return 1, f"Readonly mode blocks {tool_name}"
         if tool_name == "host.exec_cmd":

@@ -10,8 +10,8 @@ from pathlib import Path
 
 import verkt
 
-_DELEGATES = {"run": "verkt_plugins.runner", "mcp": "verkt_plugins.mcp_server",
-              "harvest": "verkt_plugins.self_learning", "gc": "verkt_plugins.gc_maintenance"}
+_DELEGATES = {"run": "runner", "mcp": "mcp_server", "harvest": "self_learning", "gc": "gc_maintenance",
+              "memory:export": "memory_sync", "memory:import": "memory_sync"}
 
 
 def _check_path(raw: str, *, want_dir: bool = False) -> Path:
@@ -96,10 +96,10 @@ async def _dispatch(a: argparse.Namespace) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     raw = sys.argv[1:] if argv is None else list(argv)
-    if raw and raw[0] in _DELEGATES:
+    if raw and (mod := _DELEGATES.get(":".join(raw[:2])) or _DELEGATES.get(raw[0])):
         import subprocess
 
-        return subprocess.run([sys.executable, "-m", _DELEGATES[raw[0]], *raw[1:]], check=False).returncode
+        return subprocess.run([sys.executable, "-m", f"verkt_plugins.{mod}", *raw[1:]], check=False).returncode
     parser = _build_parser()
     try:
         args = parser.parse_args(raw)

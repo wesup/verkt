@@ -31,7 +31,7 @@ from verkt_plugins import tg_config as _tgc
 from verkt_plugins.backend_acp import AcpPersistentBackend, EffortLevel
 from verkt_plugins.bg_jobs import BackgroundJobWorker, BgJobRecord, BgJobStore
 from verkt_plugins.external_tools import ExternalToolSpec, build_external_tools_plugin, load_external_tools_config
-from verkt_plugins.profile_topics import TopicProfile, TopicsRegistry, WorkspaceLockManager, load_topics_config
+from verkt_plugins.profile_topics import TopicProfile, TopicsHotReloader, TopicsRegistry, WorkspaceLockManager
 from verkt_plugins.scheduler import ScheduleStore
 from verkt_plugins.tg_approvals import ApprovalTaskManager
 from verkt_plugins.tg_commands import CommandContext, handle_command, reload_persisted_state
@@ -68,11 +68,12 @@ class TelegramChannelBot:
         self._artifacts = SqliteArtifactStore(self._db, cfg.state_dir / "blobs")
         self._bg_jobs, self._schedules = BgJobStore(self._db), ScheduleStore(self._db)
         self._approvals, self._ws_locks = ApprovalTaskManager(), WorkspaceLockManager()
-        self._topics: TopicsRegistry | None = (
-            load_topics_config(cfg.topics_config, state_dir=cfg.state_dir, deny_paths=cfg.deny_paths)
+        self._topics_reloader: TopicsHotReloader | None = (
+            TopicsHotReloader(cfg.topics_config, state_dir=cfg.state_dir, deny_paths=cfg.deny_paths)
             if cfg.topics_config is not None
             else None
         )
+        self._topics: TopicsRegistry | None = self._topics_reloader.current if self._topics_reloader else None
         self._external_tools: tuple[ExternalToolSpec, ...] = ()
         self._plugin_closers: list[Callable[[], Awaitable[None]]] = []
         if cfg.external_tools_config is not None:
@@ -180,8 +181,19 @@ class TelegramChannelBot:
     async def __aexit__(self, *_exc: object) -> None:
         await self.close()
 
+    def _refresh_topics(self) -> TopicsRegistry | None:
+        if self._topics_reloader is None:
+            return self._topics
+        prev_err = self._topics_reloader.last_error
+        self._topics, _ = self._topics_reloader.maybe_reload()
+        err = self._topics_reloader.last_error
+        if err and err != prev_err:
+            self._log_err("topics reload failed", RuntimeError(err))
+        return self._topics
+
     def _topic_for(self, skey: SessionKey) -> TopicProfile | None:
-        return self._topics.resolve(skey) if self._topics is not None else None
+        topics = self._refresh_topics()
+        return topics.resolve(skey) if topics is not None else None
 
     def _ro_ceiling(self, skey: SessionKey) -> bool:
         topic = self._topic_for(skey)
@@ -345,6 +357,7 @@ class TelegramChannelBot:
     async def handle_update(self, update: dict[str, Any], *, background_text: bool = False) -> None:
         if not self._started:
             await self.start()
+        self._refresh_topics()
         if not isinstance(cast(object, update), dict):
             return
         if isinstance(cb_obj := update.get("callback_query"), dict):

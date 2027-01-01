@@ -15,9 +15,12 @@ if TYPE_CHECKING:
         compose_plugins,
         load_external_tools_config,
     )
+    from verkt_plugins.lsp_diag import PersistentLspClient, build_lsp_diag_plugin, collect_lsp_diagnostics
     from verkt_plugins.mcp_server import McpServer
+    from verkt_plugins.memory_sync import export_memory, import_memory
     from verkt_plugins.profile_topics import (
         TopicProfile,
+        TopicsHotReloader,
         TopicsRegistry,
         WorkspaceLockManager,
         build_topic_context_sections,
@@ -25,15 +28,19 @@ if TYPE_CHECKING:
         read_context_file_safe,
         write_topic_state_safe,
     )
+    from verkt_plugins.q_llm import QuarantinedLlmRunner, format_for_p_llm, quarantine_untrusted_text
+    from verkt_plugins.repo_map import RepoMapCache, build_repo_map, build_repo_map_plugin
     from verkt_plugins.review_loop import ReviewFinding, ReviewVerdict, execute_with_review, parse_review_verdict
     from verkt_plugins.runner import run_agent_task
     from verkt_plugins.scheduler import ScheduleRecord, ScheduleStore
     from verkt_plugins.stt import SttConfig, SttResult, transcribe_audio
     from verkt_plugins.tg_live_ui import LiveProgressReporter, build_approval_keyboard, build_cancel_keyboard
     from verkt_plugins.turn_timeouts import TimeoutPhase, TimeoutPolicy, TurnTimeoutController
+    from verkt_plugins.workspace_lock import AsyncWorkspaceFlock, WorkspaceFlock, WorkspaceLockTimeoutError
 
 __all__ = [
     "AcpPersistentBackend",
+    "AsyncWorkspaceFlock",
     "BackgroundJobWorker",
     "BgJobRecord",
     "BgJobStore",
@@ -42,6 +49,9 @@ __all__ = [
     "ExternalToolSpec",
     "LiveProgressReporter",
     "McpServer",
+    "PersistentLspClient",
+    "QuarantinedLlmRunner",
+    "RepoMapCache",
     "ReviewFinding",
     "ReviewVerdict",
     "ScheduleRecord",
@@ -51,18 +61,29 @@ __all__ = [
     "TimeoutPhase",
     "TimeoutPolicy",
     "TopicProfile",
+    "TopicsHotReloader",
     "TopicsRegistry",
     "TurnTimeoutController",
+    "WorkspaceFlock",
     "WorkspaceLockManager",
+    "WorkspaceLockTimeoutError",
     "build_approval_keyboard",
     "build_cancel_keyboard",
     "build_external_tools_plugin",
+    "build_lsp_diag_plugin",
+    "build_repo_map",
+    "build_repo_map_plugin",
     "build_topic_context_sections",
+    "collect_lsp_diagnostics",
     "compose_plugins",
     "execute_with_review",
+    "export_memory",
+    "format_for_p_llm",
+    "import_memory",
     "load_external_tools_config",
     "load_topics_config",
     "parse_review_verdict",
+    "quarantine_untrusted_text",
     "read_context_file_safe",
     "run_agent_task",
     "transcribe_audio",
@@ -72,6 +93,7 @@ __all__ = [
 _REVIEW_EXPORTS = frozenset({"ReviewFinding", "ReviewVerdict", "execute_with_review", "parse_review_verdict"})
 _TOPICS_EXPORTS = frozenset({
     "TopicProfile",
+    "TopicsHotReloader",
     "TopicsRegistry",
     "WorkspaceLockManager",
     "build_topic_context_sections",
@@ -101,6 +123,16 @@ _WAVE_B_EXPORTS: dict[str, str] = {
     "TimeoutPhase": "verkt_plugins.turn_timeouts",
     "TimeoutPolicy": "verkt_plugins.turn_timeouts",
     "TurnTimeoutController": "verkt_plugins.turn_timeouts",
+}
+
+
+_WAVE_E_EXPORTS: dict[str, str] = {
+    "RepoMapCache": "repo_map", "build_repo_map": "repo_map", "build_repo_map_plugin": "repo_map",
+    "PersistentLspClient": "lsp_diag", "build_lsp_diag_plugin": "lsp_diag", "collect_lsp_diagnostics": "lsp_diag",
+    "QuarantinedLlmRunner": "q_llm", "format_for_p_llm": "q_llm", "quarantine_untrusted_text": "q_llm",
+    "AsyncWorkspaceFlock": "workspace_lock", "WorkspaceFlock": "workspace_lock",
+    "WorkspaceLockTimeoutError": "workspace_lock",
+    "export_memory": "memory_sync", "import_memory": "memory_sync",
 }
 
 
@@ -153,4 +185,19 @@ def __getattr__(name: str) -> Any:
         from verkt_plugins import turn_timeouts
 
         return getattr(turn_timeouts, name)
+    if (mod_e := _WAVE_E_EXPORTS.get(name)) is not None:
+        if mod_e == "repo_map":
+            from verkt_plugins import repo_map
+            return getattr(repo_map, name)
+        if mod_e == "lsp_diag":
+            from verkt_plugins import lsp_diag
+            return getattr(lsp_diag, name)
+        if mod_e == "q_llm":
+            from verkt_plugins import q_llm
+            return getattr(q_llm, name)
+        if mod_e == "workspace_lock":
+            from verkt_plugins import workspace_lock
+            return getattr(workspace_lock, name)
+        from verkt_plugins import memory_sync
+        return getattr(memory_sync, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
