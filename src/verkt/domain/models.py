@@ -7,7 +7,7 @@ import json
 import math
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Literal
+from typing import Any, Literal
 
 
 def require_pos_int(name: str, val: object) -> None:
@@ -112,11 +112,9 @@ class ResourceLimits:
             require_pos_int(k, v)
 
     def to_canonical_dict(self) -> dict[str, int]:
-        return {
-            "rlimit_as_mb": self.rlimit_as_mb, "rlimit_cpu_sec": self.rlimit_cpu_sec,
-            "rlimit_fsize_mb": self.rlimit_fsize_mb, "rlimit_nofile": self.rlimit_nofile,
-            "wall_timeout_sec": self.wall_timeout_sec, "max_output_bytes": self.max_output_bytes,
-        }
+        return {"rlimit_as_mb": self.rlimit_as_mb, "rlimit_cpu_sec": self.rlimit_cpu_sec,
+                "rlimit_fsize_mb": self.rlimit_fsize_mb, "rlimit_nofile": self.rlimit_nofile,
+                "wall_timeout_sec": self.wall_timeout_sec, "max_output_bytes": self.max_output_bytes}
 
 
 @dataclass(frozen=True, slots=True)
@@ -141,15 +139,11 @@ class BoundaryFacts:
         )
 
     def to_json(self) -> str:
-        return json.dumps(
-            {
-                "backend": self.backend, "fs_isolation": self.fs_isolation.value,
-                "net_isolation": self.net_isolation.value, "pid_isolation": self.pid_isolation.value,
-                "env_sanitized": self.env_sanitized, "rlimits_applied": self.rlimits_applied,
-                "workspace_mode": self.workspace_mode,
-            },
-            sort_keys=True, separators=(",", ":"),
-        )
+        d = {"backend": self.backend, "fs_isolation": self.fs_isolation.value,
+             "net_isolation": self.net_isolation.value, "pid_isolation": self.pid_isolation.value,
+             "env_sanitized": self.env_sanitized, "rlimits_applied": self.rlimits_applied,
+             "workspace_mode": self.workspace_mode}
+        return json.dumps(d, sort_keys=True, separators=(",", ":"))
 
 
 @dataclass(frozen=True, slots=True)
@@ -166,10 +160,8 @@ class ToolIntent:
 
     @property
     def idempotency_key(self) -> str:
-        payload = [
-            "verkt-intent-v1", self.run_id, self.step_idx, self.tool_call_id, self.tool_name, self.args_canonical_json
-        ]
-        return hashlib.sha256(json.dumps(payload, separators=(",", ":")).encode("utf-8")).hexdigest()
+        p = ["verkt-intent-v1", self.run_id, self.step_idx, self.tool_call_id, self.tool_name, self.args_canonical_json]
+        return hashlib.sha256(json.dumps(p, separators=(",", ":")).encode("utf-8")).hexdigest()
 
     @property
     def action_hash(self) -> str:
@@ -199,6 +191,42 @@ class ToolReceipt:
 
 
 @dataclass(frozen=True, slots=True)
+class ContentBlock:
+    type: Literal["text", "image", "document"]
+    text: str | None = None
+    mime_type: str | None = None
+    data_b64: str | None = None
+    artifact_id: str | None = None
+    filename: str | None = None
+    byte_size: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.type == "text":
+            if not isinstance(self.text, str):
+                raise ValueError("text ContentBlock requires str text")
+        elif self.type in ("image", "document"):
+            m = self.mime_type
+            if not isinstance(m, str) or not m or "\x00" in m or any(c.isspace() for c in m):
+                raise ValueError(f"invalid mime_type: {m!r}")
+            if self.byte_size is not None:
+                require_nonneg_int("byte_size", self.byte_size)
+            ok_d = isinstance(self.data_b64, str) and bool(self.data_b64.strip())
+            ok_a = isinstance(self.artifact_id, str) and bool(self.artifact_id.strip())
+            if not (ok_d or ok_a):
+                raise ValueError("image/document ContentBlock requires data_b64 or artifact_id")
+        else:
+            raise ValueError(f"unsupported ContentBlock type: {self.type!r}")
+
+    def to_storage_dict(self) -> dict[str, Any]:
+        ks = ("text", "mime_type", "artifact_id", "filename", "byte_size")
+        return {"type": self.type, **{k: v for k in ks if (v := getattr(self, k)) is not None}}
+
+    def to_wire_dict(self) -> dict[str, Any]:
+        d = self.to_storage_dict()
+        return {**d, "data_b64": self.data_b64} if self.data_b64 is not None else d
+
+
+@dataclass(frozen=True, slots=True)
 class CapabilityMatrix:
     provider_id: str
     model_id: str
@@ -210,6 +238,7 @@ class CapabilityMatrix:
     cached_input_usd_per_1m: float
     output_usd_per_1m: float
     recommended_profile: ModelProfile = ModelProfile.FRONTIER
+    supports_vision: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -222,12 +251,8 @@ class LlmUsage:
     latency_ms: int
 
     def __post_init__(self) -> None:
-        for k, v in (
-            ("input_tokens", self.input_tokens), ("cached_input_tokens", self.cached_input_tokens),
-            ("cache_write_tokens", self.cache_write_tokens), ("output_tokens", self.output_tokens),
-            ("latency_ms", self.latency_ms),
-        ):
-            require_nonneg_int(k, v)
+        for k in ("input_tokens", "cached_input_tokens", "cache_write_tokens", "output_tokens", "latency_ms"):
+            require_nonneg_int(k, getattr(self, k))
         require_nonneg_finite_float("cost_usd", self.cost_usd)
 
 
@@ -252,8 +277,7 @@ class TurnBudgetSnapshot:
     def exhausted(self) -> bool:
         return (
             self.usd_spent >= self.usd_limit
-            or self.tokens_spent >= self.tokens_limit
-            or self.step_count >= self.max_steps
+            or self.tokens_spent >= self.tokens_limit or self.step_count >= self.max_steps
         )
 
 

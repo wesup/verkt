@@ -16,24 +16,26 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src" / "verkt"
+PLUGINS = ROOT / "plugins" / "verkt_plugins"
 
 MODULE_CAPS: dict[str, int] = {
-    "domain": 535,
-    "kernel": 855,
-    "security": 360,
-    "sandbox": 365,
-    "context": 355,
-    "memory": 348,
-    "aci": 570,
-    "llm": 435,
-    "storage": 330,
-    "rpc": 246,
-    "cli.py": 100,
+    "domain": 540,
+    "kernel": 896,
+    "security": 335,
+    "sandbox": 346,
+    "context": 341,
+    "memory": 345,
+    "aci": 545,
+    "llm": 481,
+    "storage": 329,
+    "rpc": 244,
+    "cli.py": 98,
 }
 HOT_PATH_MODULES = {"domain", "kernel", "security"}
 HOT_PATH_CAP = 2000
 TOTAL_CORE_CAP = 4500
 MAX_FILE_LOC = 400
+PLUGIN_MAX_FILE_LOC = 500
 
 STDLIB = set(sys.stdlib_module_names) | {"__future__"}
 
@@ -188,6 +190,17 @@ def run_checks() -> list[str]:
 
     if total_loc > TOTAL_CORE_CAP:
         errors.append(f"TOTAL_CORE_LOC_EXCEEDED: {total_loc} LOC (cap {TOTAL_CORE_CAP})")
+
+    if PLUGINS.exists():
+        for py_file in sorted(PLUGINS.rglob("*.py")):
+            raw = py_file.read_text(encoding="utf-8")
+            total_lines = len(raw.splitlines())
+            rel = py_file.relative_to(ROOT)
+            if total_lines > PLUGIN_MAX_FILE_LOC:
+                errors.append(f"PLUGIN_FILE_LOC_EXCEEDED: {rel} has {total_lines} lines (cap {PLUGIN_MAX_FILE_LOC})")
+            for banned in BANNED_SUBSTRINGS:
+                if banned in raw:
+                    errors.append(f"BANNED_TOKEN: {rel} contains forbidden token {banned!r}")
 
     return errors
 

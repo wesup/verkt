@@ -21,16 +21,27 @@ from verkt.domain.models import (
     require_pos_int,
 )
 from verkt.domain.security import ExecutionGrant
-from verkt.kernel.dispatch import RunState, append_turn_msg, audit_event, dispatch_tool_call, now_ms
-from verkt.kernel.ports import KernelDeps, RunRequest, RunResult
+from verkt.kernel.dispatch import (
+    RunState,
+    append_turn_msg,
+    audit_event,
+    dispatch_tool_call,
+    drain_steer,
+    emit_hook,
+    now_ms,
+    prepare_user_turn,
+)
+from verkt.kernel.ports import KernelDeps, RunRequest, RunResult, TurnControl
+
+
+def _id_str(s: str) -> str:
+    return s
 
 
 def _purpose_for_role(role: str) -> LlmCallPurpose:
-    if role == "subagent_ro":
-        return LlmCallPurpose.SUBAGENT_RO
-    if role == "subagent_worktree":
-        return LlmCallPurpose.SUBAGENT_WORKTREE
-    return LlmCallPurpose.MAIN_LOOP
+    return {"subagent_ro": LlmCallPurpose.SUBAGENT_RO, "subagent_worktree": LlmCallPurpose.SUBAGENT_WORKTREE}.get(
+        role, LlmCallPurpose.MAIN_LOOP
+    )
 
 
 class KernelEngine:
@@ -64,30 +75,33 @@ class KernelEngine:
     ) -> RunResult:
         await self._deps.sessions.update_run(
             run_id, phase=RunPhase.FAILED, taint_level=taint, step_count=steps,
-            finished_at_ms=now_ms(self._deps), error_code=code, error_detail=detail,
-        )
+            finished_at_ms=now_ms(self._deps), error_code=code, error_detail=detail)
         return RunResult(run_id, req.session_id, RunPhase.FAILED, final_output, taint, steps, code, detail)
 
     async def _cancel(self, st: RunState) -> RunResult:
         await self._deps.sessions.update_run(
             st.run_id, phase=RunPhase.CANCELLED, taint_level=st.taint,
-            step_count=st.step_count, finished_at_ms=now_ms(self._deps), error_code="CANCELLED",
-        )
+            step_count=st.step_count, finished_at_ms=now_ms(self._deps), error_code="CANCELLED")
         return RunResult(
-            st.run_id, st.req.session_id, RunPhase.CANCELLED, st.final_output, st.taint, st.step_count, "CANCELLED",
-        )
+            st.run_id, st.req.session_id, RunPhase.CANCELLED, st.final_output, st.taint, st.step_count, "CANCELLED")
 
     async def _complete_model(
         self, st: RunState, frozen_prefix: list[dict[str, Any]],
         tl_msgs: list[dict[str, Any]], tail_msgs: list[dict[str, Any]],
     ) -> tuple[dict[str, Any], Any] | None:
         fn = self._deps.model.complete
+        params = inspect.signature(fn).parameters
         kw: dict[str, Any] = {
             "frozen_prefix": frozen_prefix, "timeline": tl_msgs, "ephemeral_tail": tail_msgs,
             "tools": self._deps.context.tools, "purpose": st.purpose,
         }
-        if st.cancel_event is not None and "cancel_event" in inspect.signature(fn).parameters:
+        if st.cancel_event is not None and "cancel_event" in params:
             kw["cancel_event"] = st.cancel_event
+        if st.hooks is not None and st.hooks.on_delta is not None and "on_delta" in params:
+            cb = st.hooks.on_delta
+            async def _on_delta(chunk: str) -> None:
+                await emit_hook(cb, chunk)
+            kw["on_delta"] = _on_delta
         if st.cancel_event is None:
             return await fn(**kw)
         if st.cancel_event.is_set():
@@ -144,16 +158,22 @@ class KernelEngine:
             if (st.cancel_event is not None and st.cancel_event.is_set()) or st.doom_hard_stopped:
                 break
 
+    async def _drain_steer(self, st: RunState) -> int:
+        san = self._deps.ingress_sanitizer or _id_str
+        async def _app(m: dict[str, Any]) -> None:
+            await append_turn_msg(self._deps, st, m, role="steer", taint=st.taint)
+        return await drain_steer(st, sanitize_fn=san, append_turn_fn=_app)
+
     async def _step_and_settle(self, st: RunState, cancel_event: asyncio.Event | None) -> RunResult:
         stop_gate_retries = 0
         while True:
             await self._deps.sessions.update_run(
-                st.run_id, phase=RunPhase.STEP_LOOP, taint_level=st.taint, step_count=st.step_count,
-            )
+                st.run_id, phase=RunPhase.STEP_LOOP, taint_level=st.taint, step_count=st.step_count)
             while st.step_count < st.req.grant.max_steps:
                 if cancel_event is not None and cancel_event.is_set():
                     return await self._cancel(st)
-
+                await emit_hook(st.hooks.on_step if st.hooks else None, st.step_count + 1, RunPhase.STEP_LOOP)
+                await self._drain_steer(st)
                 await self._maybe_compact(st)
                 frozen_prefix, tl_msgs, tail_msgs = self._deps.context.build_request(st.timeline, st.ephemeral_tail)
                 st.ephemeral_tail.clear()
@@ -161,26 +181,21 @@ class KernelEngine:
                 if comp is None:
                     return await self._cancel(st)
                 assistant_msg, usage = comp
-                cap = self._deps.model.capabilities()
-                cur_ph = self._deps.context.prefix_hash
+                cap, cur_ph = self._deps.model.capabilities(), self._deps.context.prefix_hash
                 budget = await self._deps.ledger.record_call(
                     call_id=str(uuid.uuid4()), run_id=st.run_id, root_run_id=st.root_run_id,
                     session_id=st.req.session_id, purpose=st.purpose, provider_id=cap.provider_id,
                     model_id=cap.model_id, prefix_hash=cur_ph, prev_prefix_hash=st.prev_prefix_hash,
-                    usage=usage, now_ms=now_ms(self._deps),
-                )
-                st.budget = budget
-                st.prev_prefix_hash = cur_ph
+                    usage=usage, now_ms=now_ms(self._deps))
+                st.budget, st.prev_prefix_hash = budget, cur_ph
                 await append_turn_msg(self._deps, st, assistant_msg, role="assistant", taint=st.taint)
                 st.timeline.append(assistant_msg)
 
                 raw_tcs = cast(list[Any], assistant_msg.get("tool_calls") or [])
                 if not raw_tcs:
-                    st.final_output = str(assistant_msg.get("content") or "")
-                    st.step_count += 1
+                    st.final_output, st.step_count = str(assistant_msg.get("content") or ""), st.step_count + 1
                     await self._deps.sessions.update_run(
-                        st.run_id, phase=RunPhase.STEP_LOOP, taint_level=st.taint, step_count=st.step_count,
-                    )
+                        st.run_id, phase=RunPhase.STEP_LOOP, taint_level=st.taint, step_count=st.step_count)
                     break
 
                 await self._handle_tool_calls(st, raw_tcs)
@@ -190,93 +205,79 @@ class KernelEngine:
                 if st.doom_hard_stopped:
                     return await self._fail(
                         st.run_id, st.req, st.taint, st.step_count,
-                        "DOOM_LOOP_HARD_STOP", "Doom-loop hard-stop limit exceeded", st.final_output,
-                    )
+                        "DOOM_LOOP_HARD_STOP", "Doom-loop hard-stop limit exceeded", st.final_output)
                 await self._deps.sessions.update_run(
-                    st.run_id, phase=RunPhase.STEP_LOOP, taint_level=st.taint, step_count=st.step_count,
-                )
+                    st.run_id, phase=RunPhase.STEP_LOOP, taint_level=st.taint, step_count=st.step_count)
                 if budget.exhausted:
                     break
 
+            await self._drain_steer(st)
             await self._deps.sessions.update_run(
-                st.run_id, phase=RunPhase.SETTLE, taint_level=st.taint, step_count=st.step_count,
-            )
+                st.run_id, phase=RunPhase.SETTLE, taint_level=st.taint, step_count=st.step_count)
             if self._deps.stop_gate is not None and st.req.worktree_path is not None:
                 ok, violations = await asyncio.to_thread(
-                    self._deps.stop_gate.verify_worktree, st.req.worktree_path, st.req.base_ref,
-                )
+                    self._deps.stop_gate.verify_worktree, st.req.worktree_path, st.req.base_ref)
                 if not ok:
-                    budget_exhausted = st.budget is not None and st.budget.exhausted
-                    can_retry = (
-                        not budget_exhausted
-                        and stop_gate_retries < self._max_stop_gate_retries
-                        and st.step_count < st.req.grant.max_steps
-                    )
-                    if can_retry:
+                    b_ex = st.budget is not None and st.budget.exhausted
+                    can_r = stop_gate_retries < self._max_stop_gate_retries and st.step_count < st.req.grant.max_steps
+                    if not b_ex and can_r:
                         stop_gate_retries += 1
                         st.ephemeral_tail.append("[STOP_GATE_VIOLATIONS]\n" + "\n".join(violations))
                         continue
                     return await self._fail(
                         st.run_id, st.req, st.taint, st.step_count,
-                        "STOP_GATE_REJECTED", "; ".join(violations), st.final_output,
-                    )
+                        "STOP_GATE_REJECTED", "; ".join(violations), st.final_output)
 
             await self._deps.sessions.update_run(
                 st.run_id, phase=RunPhase.COMPLETED, taint_level=st.taint,
-                step_count=st.step_count, finished_at_ms=now_ms(self._deps),
-            )
-            return RunResult(st.run_id, st.req.session_id, RunPhase.COMPLETED,
-                             st.final_output, st.taint, st.step_count)
+                step_count=st.step_count, finished_at_ms=now_ms(self._deps))
+            return RunResult(st.run_id, st.req.session_id, RunPhase.COMPLETED, st.final_output, st.taint, st.step_count)
 
-    async def run(self, req: RunRequest, *, cancel_event: asyncio.Event | None = None) -> RunResult:
+    async def run(
+        self, req: RunRequest, *, cancel_event: asyncio.Event | None = None, control: TurnControl | None = None,
+    ) -> RunResult:
         """Execute a single run through INGRESS -> ADMIT -> STEP_LOOP -> SETTLE."""
+        if control is not None and control.cancel_event is not None:
+            cancel_event = control.cancel_event
         run_id = req.run_id or str(uuid.uuid4())
         root_run_id = req.root_run_id or run_id
-        if not isinstance(cast(object, req.prompt), str) or not req.prompt.strip():
+        if not isinstance(cast(object, req.prompt), str) or (not req.content_blocks and not req.prompt.strip()):
             return RunResult(run_id, req.session_id, RunPhase.FAILED, "", req.initial_taint, 0,
                              "INVALID_PROMPT", "Prompt must be a non-empty string")
-        prompt = self._deps.ingress_sanitizer(req.prompt) if self._deps.ingress_sanitizer is not None else req.prompt
+        san = self._deps.ingress_sanitizer or _id_str
         ts = now_ms(self._deps)
         epoch = await self._deps.sessions.ensure_session(
             session_id=req.session_id, lane_key=req.lane_key, channel_id=req.channel_id,
             workspace_root=req.grant.workspace_root, model_profile=req.model_profile.value,
-            prefix_hash=self._deps.context.prefix_hash, now_ms=ts,
-        )
+            prefix_hash=self._deps.context.prefix_hash, now_ms=ts)
         await self._deps.sessions.create_run(
             run_id=run_id, root_run_id=root_run_id, parent_run_id=req.parent_run_id,
             session_id=req.session_id, role=req.role, grant=req.grant,
-            taint_level=req.initial_taint, worktree_path=req.worktree_path, now_ms=ts,
-        )
+            taint_level=req.initial_taint, worktree_path=req.worktree_path, now_ms=ts)
         await self._deps.sessions.update_run(
-            run_id, phase=RunPhase.ADMIT, taint_level=req.initial_taint, step_count=0,
-        )
+            run_id, phase=RunPhase.ADMIT, taint_level=req.initial_taint, step_count=0)
         root_budget = await self._deps.sessions.get_run_budget(root_run_id)
         if root_budget is not None and root_budget.exhausted:
             return await self._fail(
                 run_id, req, req.initial_taint, 0, "BUDGET_EXHAUSTED",
-                f"Root run {root_run_id} budget is already exhausted",
-            )
+                f"Root run {root_run_id} budget is already exhausted")
         if req.grant.require_verified_sandbox:
             facts = await asyncio.to_thread(self._deps.sandbox.probe)
             if not facts.satisfies_strict(allow_network=req.grant.allow_network):
                 await audit_event(
                     self._deps, "SANDBOX_FALLBACK_BLOCKED",
                     {"backend": facts.backend, "facts": json.loads(facts.to_json())},
-                    run_id=run_id, session_id=req.session_id,
-                )
+                    run_id=run_id, session_id=req.session_id)
                 return await self._fail(
                     run_id, req, req.initial_taint, 0, "SANDBOX_UNAVAILABLE",
-                    f"Sandbox backend {facts.backend!r} failed strict probe",
-                )
+                    f"Sandbox backend {facts.backend!r} failed strict probe")
         try:
             lease_token = await self._deps.leases.acquire(
-                req.lane_key, run_id, self._lease_ttl_ms, now_ms(self._deps),
-            )
+                req.lane_key, run_id, self._lease_ttl_ms, now_ms(self._deps))
         except FencingError as exc:
             await audit_event(
                 self._deps, "FENCING_LEASE_REJECTED", {"lane_key": req.lane_key, "reason": str(exc)},
-                run_id=run_id, session_id=req.session_id,
-            )
+                run_id=run_id, session_id=req.session_id)
             return await self._fail(run_id, req, req.initial_taint, 0, "FENCING_LEASE_REJECTED", str(exc))
 
         hb_stop = asyncio.Event()
@@ -296,30 +297,27 @@ class KernelEngine:
             taint=req.initial_taint, cwd=(req.worktree_path or req.grant.workspace_root),
             purpose=(req.purpose or _purpose_for_role(req.role)), epoch=epoch,
             cancel_event=cancel_event, thread_cancel=thread_cancel,
-        )
+            hooks=control.hooks if control is not None else None,
+            steer_queue=control.steer_queue if control is not None else None)
         try:
             prior = await self._deps.sessions.load_turns(req.session_id, st.epoch)
-            st.timeline = []
-            for r in prior:
-                loaded = cast(dict[str, Any], json.loads(str(r["content_json"])))
-                if r.get("offload_artifact_id") is not None and "offload_artifact_id" not in loaded:
-                    loaded["offload_artifact_id"] = str(r["offload_artifact_id"])
-                st.timeline.append(loaded)
-            user_msg = {"role": "user", "content": prompt}
-            await append_turn_msg(self._deps, st, user_msg, role="user", taint=st.taint)
-            st.timeline.append(user_msg)
+            st.timeline = [
+                {**cast(dict[str, Any], json.loads(str(r["content_json"]))),
+                 **({"offload_artifact_id": str(r["offload_artifact_id"])} if r.get("offload_artifact_id") else {})}
+                for r in prior]
+            store_msg, wire_msg = prepare_user_turn(req, san)
+            await append_turn_msg(self._deps, st, store_msg, role="user", taint=st.taint)
+            st.timeline.append(wire_msg)
             return await self._step_and_settle(st, cancel_event)
         except asyncio.CancelledError:
             await self._deps.sessions.update_run(
                 run_id, phase=RunPhase.CANCELLED, taint_level=st.taint,
-                step_count=st.step_count, finished_at_ms=now_ms(self._deps), error_code="CANCELLED",
-            )
+                step_count=st.step_count, finished_at_ms=now_ms(self._deps), error_code="CANCELLED")
             raise
         except FencingError as exc:
             await audit_event(
                 self._deps, "FENCING_LEASE_REJECTED", {"lane_key": req.lane_key, "reason": str(exc)},
-                run_id=run_id, session_id=req.session_id,
-            )
+                run_id=run_id, session_id=req.session_id)
             return await self._fail(run_id, req, st.taint, st.step_count, "FENCING_LEASE_REJECTED", str(exc))
         except Exception as exc:
             return await self._fail(run_id, req, st.taint, st.step_count, "KERNEL_ERROR", str(exc))
@@ -344,12 +342,10 @@ class KernelEngine:
             raise PermissionError("subagent_ro cannot be granted rw_paths")
         child_run_id = str(uuid.uuid4())
         child_grant = parent_grant.attenuate(
-            suffix=role, allowed_tools=allowed_tools, rw_paths=rw_paths if role == "subagent_worktree" else (),
-        )
+            suffix=role, allowed_tools=allowed_tools, rw_paths=rw_paths if role == "subagent_worktree" else ())
         child_req = RunRequest(
             f"sub:{child_run_id}", f"{role}:{child_run_id}", prompt, child_grant,
             run_id=child_run_id, root_run_id=root_run_id, parent_run_id=parent_run_id,
-            role=role, initial_taint=parent_taint, worktree_path=worktree_path,
-        )
+            role=role, initial_taint=parent_taint, worktree_path=worktree_path)
         res = await self.run(child_req, cancel_event=cancel_event)
         return res, parent_taint.escalate(res.taint_level)

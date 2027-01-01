@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
 from verkt.context.prefix import FrozenPrefix, estimate_tokens, require_str
 from verkt.domain.models import require_nonneg_int, require_pos_finite_float, require_pos_int
@@ -20,26 +20,51 @@ class CompactionPlan:
 
 
 def _estimate_turn_tokens(turn: dict[str, Any]) -> int:
-    return estimate_tokens(json.dumps(turn, sort_keys=True, separators=(",", ":"), allow_nan=False))
+    c: object = turn.get("content")
+    if not isinstance(c, list):
+        return estimate_tokens(json.dumps(turn, sort_keys=True, separators=(",", ":"), allow_nan=False))
+    toks = 4
+    for raw in cast(list[object], c):
+        if isinstance(raw, dict):
+            b = cast(dict[str, Any], raw)
+            bt = b.get("type")
+            toks += 1000 if bt in ("image", "document") else estimate_tokens(
+                str(b.get("text", "")) if bt == "text" else json.dumps(b, sort_keys=True, separators=(",", ":"))
+            )
+    return toks
+
+
+def _shrink_text(text: str, role: str, max_chars: int) -> str:
+    if len(text) <= max_chars:
+        return text
+    keep = min(400, max(1, max_chars // 3))
+    omitted = len(text) - 2 * keep
+    if omitted <= 0:
+        return text
+    return f"{text[:keep]}\n... [COMPACTED_TURN role={role} omitted_chars={omitted}] ...\n{text[-keep:]}"
+
+
+def _compact_block(raw: object, role: str, max_chars: int) -> Any:
+    if not isinstance(raw, dict):
+        return raw
+    b = cast(dict[str, Any], raw)
+    if b.get("type") == "text" and isinstance(b.get("text"), str):
+        return {**b, "text": _shrink_text(b["text"], role, max_chars)}
+    return dict(b)
 
 
 def _compact_turn(turn: dict[str, Any], max_old_turn_chars: int) -> dict[str, Any]:
     role = turn.get("role")
     if role == "tool":
         artifact_id = turn.get("offload_artifact_id") or turn.get("artifact_id") or "inline"
-        compacted = dict(turn)
-        compacted["content"] = f"[COMPACTED_TOOL_OUTPUT artifact_id={artifact_id}]"
-        return compacted
-    content = turn.get("content")
-    if role in ("user", "assistant") and isinstance(content, str) and len(content) > max_old_turn_chars:
-        keep = min(400, max(1, max_old_turn_chars // 3))
-        omitted = len(content) - 2 * keep
-        if omitted > 0:
-            compacted = dict(turn)
-            compacted["content"] = (
-                f"{content[:keep]}\n... [COMPACTED_TURN role={role} omitted_chars={omitted}] ...\n{content[-keep:]}"
-            )
-            return compacted
+        return {**turn, "content": f"[COMPACTED_TOOL_OUTPUT artifact_id={artifact_id}]"}
+    content: object = turn.get("content")
+    if role in ("user", "assistant"):
+        if isinstance(content, str):
+            return {**turn, "content": _shrink_text(content, role, max_old_turn_chars)}
+        if isinstance(content, list):
+            blks = [_compact_block(b, role, max_old_turn_chars) for b in cast(list[object], content)]
+            return {**turn, "content": blks}
     return dict(turn)
 
 

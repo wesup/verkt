@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import threading
 import time
 from collections.abc import Awaitable, Callable, Sequence
@@ -10,6 +11,7 @@ from typing import Any, Literal, Protocol, runtime_checkable
 
 from verkt.domain.models import (
     BoundaryFacts,
+    ContentBlock,
     LlmCallPurpose,
     ModelProfile,
     PolicyDecision,
@@ -167,6 +169,23 @@ class RunRequest:
     worktree_path: str | None = None
     base_ref: str = "HEAD"
     purpose: LlmCallPurpose | None = None
+    content_blocks: tuple[ContentBlock, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class TurnHooks:
+    on_step: Callable[[int, RunPhase], Awaitable[None] | None] | None = None
+    on_tool_start: Callable[[str, str, dict[str, Any]], Awaitable[None] | None] | None = None
+    on_tool_end: Callable[[str, str, int, int], Awaitable[None] | None] | None = None
+    on_delta: Callable[[str], Awaitable[None] | None] | None = None
+    on_approval_wait: Callable[[bool], Awaitable[None] | None] | None = None
+
+
+@dataclass(slots=True)
+class TurnControl:
+    cancel_event: asyncio.Event | None = None
+    steer_queue: asyncio.Queue[str] | None = None
+    hooks: TurnHooks | None = None
 
 
 @dataclass(frozen=True, slots=True)

@@ -5,6 +5,7 @@ from __future__ import annotations
 from verkt.domain.models import (
     BoundaryFacts,
     CapabilityMatrix,
+    ContentBlock,
     FencingError,
     IsolationState,
     LlmCallPurpose,
@@ -42,7 +43,7 @@ from verkt.domain.protocols import (
 from verkt.domain.security import MAX_MANDATE_TTL_MS, ExecutionGrant, OwnerMandate, is_within_any, norm_path
 
 __all__ = [
-    "ArtifactStore", "BoundaryFacts", "CapabilityMatrix", "CostLedger", "ExecutionGrant",
+    "ArtifactStore", "BoundaryFacts", "CapabilityMatrix", "ContentBlock", "CostLedger", "ExecutionGrant",
     "FencingError", "IsolationState", "LaneLeaseStore", "LlmCallPurpose", "LlmUsage",
     "MAX_MANDATE_TTL_MS", "MandateNonceStore", "MandateReplayError", "MemoryFact",
     "MemoryQuery", "MemoryStore", "ModelBackend", "ModelProfile", "OwnerMandate",

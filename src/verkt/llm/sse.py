@@ -55,38 +55,40 @@ class SseAccumulator:
         self._open_text: set[int] = set()
         self._in = self._cached = self._write = self._out = 0
 
-    def feed_line(self, line: str) -> None:
+    def feed_line(self, line: str) -> str | None:
         s = line.rstrip("\r\n")
         if not s or s.startswith(":"):
-            return
+            return None
         if s.startswith("event:"):
             self._event = s[6:].strip()
-            return
+            return None
         if not s.startswith("data:"):
-            return
+            return None
         data = s[5:].lstrip(" ")
         if self._proto == "openai" and data == "[DONE]":
             self._done = True
-            return
+            return None
         try:
             payload = _as_dict(json.loads(data))
         except json.JSONDecodeError as exc:
             raise StreamTruncatedError(f"Malformed SSE JSON frame: {exc}") from exc
         if payload is None:
             raise StreamTruncatedError("SSE frame payload must be a JSON object")
-        (self._on_openai if self._proto == "openai" else self._on_anthropic)(payload)
+        return (self._on_openai if self._proto == "openai" else self._on_anthropic)(payload)
 
-    def _on_openai(self, p: dict[str, Any]) -> None:
+    def _on_openai(self, p: dict[str, Any]) -> str | None:
         if (ud := _as_dict(p.get("usage"))) is not None:
             det = _as_dict(ud.get("prompt_tokens_details"))
             self._in, self._out = _nn(ud.get("prompt_tokens"), self._in), _nn(ud.get("completion_tokens"), self._out)
             self._cached = _nn(det.get("cached_tokens") if det else ud.get("cached_tokens"), self._cached)
         ch_list = p.get("choices")
         if not isinstance(ch_list, list) or not ch_list or (ch := _as_dict(cast(list[object], ch_list)[0])) is None:
-            return
+            return None
+        delta_text: str | None = None
         if (dd := _as_dict(ch.get("delta"))) is not None:
-            if isinstance(c := dd.get("content"), str):
+            if isinstance(c := dd.get("content"), str) and c:
                 self._text.append(c)
+                delta_text = c
             for it in (d for x in (dd.get("tool_calls") or ()) if (d := _as_dict(x)) is not None):
                 buf = self._tools.setdefault(_idx(it.get("index"), "tool_call"), _ToolBuf())
                 buf.call_id = cid if isinstance(cid := it.get("id"), str) and cid else buf.call_id
@@ -96,8 +98,9 @@ class SseAccumulator:
                         buf.args.append(ar)
         if isinstance(fr := ch.get("finish_reason"), str) and fr:
             self._finish = fr
+        return delta_text
 
-    def _on_anthropic(self, p: dict[str, Any]) -> None:
+    def _on_anthropic(self, p: dict[str, Any]) -> str | None:
         ev = str(p.get("type") or self._event)
         if ev == "message_start" and (m := _as_dict(p.get("message"))) and (ud := _as_dict(m.get("usage"))):
             self._in, self._out = _nn(ud.get("input_tokens"), self._in), _nn(ud.get("output_tokens"), self._out)
@@ -109,6 +112,7 @@ class SseAccumulator:
                 self._open_text.add(idx)
                 if isinstance(t := bd.get("text"), str) and t:
                     self._text.append(t)
+                    return t
             elif bt == "tool_use":
                 cid, nm = bd.get("id"), bd.get("name")
                 if not (isinstance(cid, str) and cid and isinstance(nm, str) and nm):
@@ -119,8 +123,9 @@ class SseAccumulator:
             if dt == "text_delta":
                 if idx not in self._open_text:
                     raise StreamTruncatedError(f"text_delta for unopened block {idx}")
-                if isinstance(t := dd.get("text"), str):
+                if isinstance(t := dd.get("text"), str) and t:
                     self._text.append(t)
+                    return t
             elif dt == "input_json_delta":
                 buf = self._tools.get(idx)
                 if buf is None or buf.closed:
@@ -141,6 +146,7 @@ class SseAccumulator:
             self._done = True
         elif ev == "error":
             raise StreamTruncatedError(f"Anthropic stream error: {p.get('error')!r}")
+        return None
 
     def finalize(self) -> tuple[dict[str, Any], RawUsage]:
         bad = (not self._done or self._finish is None) if self._proto == "openai" else (
