@@ -9,7 +9,7 @@ import signal
 import sys
 import uuid
 from collections import OrderedDict
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 from typing import Any, cast
 
@@ -74,10 +74,12 @@ class TelegramChannelBot:
             else None
         )
         self._external_tools: tuple[ExternalToolSpec, ...] = ()
+        self._plugin_closers: list[Callable[[], Awaitable[None]]] = []
         if cfg.external_tools_config is not None:
             eff_deny = (*cfg.deny_paths, str(cfg.state_dir))
             self._external_tools = load_external_tools_config(cfg.external_tools_config, deny_paths=eff_deny)
-            build_external_tools_plugin(self._external_tools, deny_paths=eff_deny)
+            _, ext_inv = build_external_tools_plugin(self._external_tools, deny_paths=eff_deny)
+            self._plugin_closers.append(ext_inv.aclose)
         self._client: httpx.AsyncClient | None = http_client
         self._owns_client = http_client is None
         self._shared_backends: dict[EffortLevel, AcpPersistentBackend] = {}
@@ -149,12 +151,16 @@ class TelegramChannelBot:
             self._client = None
         backends = list(self._shared_backends.values())
         self._shared_backends.clear()
+        closers = list(self._plugin_closers)
+        self._plugin_closers.clear()
         async with contextlib.AsyncExitStack() as stack:
             stack.push_async_callback(self._db.close)
             if self._owns_client and client is not None:
                 stack.push_async_callback(client.aclose)
             for backend in backends:
                 stack.push_async_callback(backend.close)
+            for close_cb in closers:
+                stack.push_async_callback(close_cb)
             if self._bg_worker is not None:
                 await self._bg_worker.stop()
             await self._approvals.close()

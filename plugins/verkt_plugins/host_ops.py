@@ -6,15 +6,17 @@ import asyncio
 import contextlib
 import fnmatch
 import ipaddress
+import json
 import math
 import os
 import re
+import shutil
 import signal
 import socket
 import stat
 import tempfile
 import urllib.parse
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, cast
 
@@ -23,6 +25,7 @@ import httpx
 from verkt.aci.primitives import PluginInvoker
 from verkt.security.pep import is_secret_path
 from verkt.security.sanitizer import clean_cut_redact
+from verkt_plugins.web_extract import html_to_markdown
 
 _PLUGIN_ID = "host"
 _MAX_READ_BYTES, _MAX_OUTPUT_BYTES, _MAX_WEB_BYTES, _MAX_REDIRECTS = 262_144, 65_536, 65_536, 3
@@ -83,6 +86,11 @@ def _sanitized_env() -> dict[str, str]:
 
 def _redact(text: str) -> str:
     return clean_cut_redact(text)[0]
+
+
+def _has_systemd() -> bool:
+    """Return True iff systemd is active (/run/systemd/system) and systemctl is on PATH."""
+    return Path("/run/systemd/system").is_dir() and shutil.which("systemctl") is not None
 
 
 def _validate_unit(raw: object) -> str:
@@ -238,7 +246,11 @@ async def _resolve_and_pin_ip(host: str, port: int) -> str:
     return pinned
 
 
-async def _web_fetch(url: str, *, _transport: httpx.AsyncBaseTransport | None = None) -> tuple[int, str]:
+async def _web_fetch(
+    url: str, *, raw: bool = False, _transport: httpx.AsyncBaseTransport | None = None,
+) -> tuple[int, str]:
+    if type(raw) is not bool:
+        return 1, "raw must be a boolean"
     if not isinstance(cast(object, url), str) or not url.strip() or any(c.isspace() for c in url) or "\x00" in url:
         return 1, "Invalid URL"
     cur_url = url.strip()
@@ -274,7 +286,11 @@ async def _web_fetch(url: str, *, _transport: httpx.AsyncBaseTransport | None = 
                         if (rem := _MAX_WEB_BYTES - len(buf)) <= 0:
                             break
                         buf.extend(chunk[:rem])
-                    return 0, _redact(f"HTTP {resp.status_code}\n{buf.decode('utf-8', 'replace')}")
+                    body = buf.decode("utf-8", "replace")
+                    ctype = resp.headers.get("content-type", "").lower()
+                    if not raw and ("text/html" in ctype or "application/xhtml" in ctype):
+                        body = html_to_markdown(body, base_url=cur_url)
+                    return 0, _redact(f"HTTP {resp.status_code}\n{body}")
             except httpx.HTTPError as exc:
                 return 1, f"HTTP error: {exc}"
     return 1, f"Too many redirects (>{_MAX_REDIRECTS})"
@@ -296,9 +312,11 @@ def _check_exec_protected(argv: list[str], protected_units: Sequence[str]) -> st
 def build_host_ops_plugin(
     *, readonly: bool = False, allow_network: bool = False,
     deny_paths: Sequence[str] = (), protected_units: Sequence[str] = (),
+    has_systemd: Callable[[], bool] | None = None,
 ) -> tuple[list[dict[str, Any]], PluginInvoker]:
     """Build Sovereign Host Ops tool catalog and async PluginInvoker."""
     deny_t, prot_t = tuple(deny_paths), tuple(protected_units)
+    check_systemd = has_systemd if has_systemd is not None else _has_systemd
     catalog: list[dict[str, Any]] = [
         _cat("host.system_info", "Read host OS, uptime, disk, mem, sockets, procs, failed.", "RO", {}),
         _cat("host.service_status", "Inspect systemd unit status & journal.", "RO", {"unit": "str", "lines": "int"}),
@@ -306,7 +324,9 @@ def build_host_ops_plugin(
         _cat("host.read_file", "Read bounded lines of host file.", "RO", {"path": "str", "start_line": "int"}),
     ]
     if allow_network:
-        catalog.append(_cat("host.web_fetch", "SSRF-safe HTTP(S) GET with pinned IP.", "RO", {"url": "str"}))
+        catalog.append(_cat(
+            "host.web_fetch", "SSRF-safe HTTP(S) GET with pinned IP & HTML->MD.", "RO", {"url": "str", "raw": "bool"},
+        ))
     if not readonly:
         catalog.extend([
             _cat("host.exec_cmd", "Run host command (shell=False, Tier-3).", "TIER3_EXTERNAL", {"argv": "list[str]"}),
@@ -320,7 +340,11 @@ def build_host_ops_plugin(
             return 1, f"Host tool unavailable: {plugin_id}:{tool_name}"
         if tool_name == "host.system_info":
             parts: list[str] = []
+            systemd_ok = check_systemd()
             for lbl, cmd in _SYSINFO_CMDS:
+                if lbl == "systemctl_failed" and not systemd_ok:
+                    parts.append("=== systemctl_failed (rc=0) ===\n[systemd unavailable: WSL2/container]")
+                    continue
                 rc, out = await _run_subproc(cmd, timeout_sec=10.0, max_bytes=16_384)
                 parts.append(f"=== {lbl} (rc={rc}) ===\n{out}")
             return 0, _redact("\n\n".join(parts)[:_MAX_OUTPUT_BYTES])
@@ -332,6 +356,14 @@ def build_host_ops_plugin(
             lines = args.get("lines", 30)
             if type(lines) is not int or not (1 <= lines <= 100):
                 return 1, "lines must be an int in 1..100"
+            if _is_protected_unit(unit, prot_t):
+                return 1, f"Protected service unit blocked: {unit}"
+            if not check_systemd():
+                return 0, json.dumps({
+                    "systemd_available": False,
+                    "unit": unit,
+                    "detail": "systemd unavailable (WSL2/container)",
+                })
             rc1, o1 = await _run_subproc(["systemctl", "status", "--no-pager", "--", unit], timeout_sec=15.0)
             rc2, o2 = await _run_subproc(["journalctl", "-u", unit, "-n", str(lines), "--no-pager"], timeout_sec=15.0)
             out = _redact(f"[systemctl rc={rc1}]\n{o1}\n\n[journalctl rc={rc2}]\n{o2}")
@@ -347,7 +379,12 @@ def build_host_ops_plugin(
                 return 1, "Invalid arguments for host.read_file"
             return await asyncio.to_thread(_read_file_sync, path, sl, el, deny_t)
         if tool_name == "host.web_fetch":
-            return await _web_fetch(str(args.get("url", ""))) if allow_network else (1, "Network access is disabled")
+            if not allow_network:
+                return 1, "Network access is disabled"
+            raw_flag = args.get("raw", False)
+            if type(raw_flag) is not bool:
+                return 1, "raw must be a boolean"
+            return await _web_fetch(str(args.get("url", "")), raw=raw_flag)
         if readonly:
             return 1, f"Readonly mode blocks {tool_name}"
         if tool_name == "host.exec_cmd":
@@ -390,6 +427,8 @@ def build_host_ops_plugin(
                 return 1, f"Invalid action: {action!r}"
             if _is_protected_unit(unit, prot_t):
                 return 1, f"Protected service unit blocked: {unit}"
+            if not check_systemd():
+                return 1, "systemd unavailable on this host (WSL2/container)"
             return await _run_subproc(["systemctl", str(action), "--", unit], timeout_sec=30.0)
         return 1, f"Unsupported host tool: {tool_name}"
 

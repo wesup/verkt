@@ -10,12 +10,12 @@ import os
 import threading
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal, cast
 
 from verkt.aci.code_exec import CodeExecRunner
-from verkt.aci.primitives import AciPrimitives
+from verkt.aci.primitives import AciPrimitives, PluginInvoker
 from verkt.aci.schemas import (
     ArtifactReadArgs,
     CallPluginToolArgs,
@@ -31,30 +31,28 @@ from verkt.context.builder import ContextBuilder
 from verkt.context.doom_loop import DoomLoopBreaker
 from verkt.context.offload import OutputOffloader
 from verkt.context.prefix import build_frozen_prefix
-from verkt.domain.models import (
-    CapabilityMatrix,
-    PolicyDecision,
-    RiskTier,
-    ToolIntent,
-    VerktError,
-)
+from verkt.domain.models import CapabilityMatrix, PolicyDecision, RiskTier, ToolIntent, VerktError
 from verkt.domain.protocols import ModelBackend
 from verkt.domain.security import ExecutionGrant, OwnerMandate
 from verkt.kernel.engine import KernelEngine
-from verkt.kernel.ports import (
-    ContextCompactionOutcome,
-    ContextDoomOutcome,
-    ContextOffloadOutcome,
-    ToolExecOutcome,
-)
+from verkt.kernel.ports import ContextCompactionOutcome, ContextDoomOutcome, ContextOffloadOutcome, ToolExecOutcome
 from verkt.llm.providers import AnthropicBackend, OpenAICompatBackend
 from verkt.llm.repair import repair_tool_args
 from verkt.security.sanitizer import clean_cut_redact
 from verkt.storage.stores import SqliteArtifactStore
 from verkt_plugins.backend_acp import AcpPersistentBackend, EffortLevel, validate_effort
 from verkt_plugins.backend_cli import CliKind, CliSubscriptionBackend
+from verkt_plugins.external_tools import (
+    ExternalToolSpec,
+    build_external_tools_plugin,
+    compose_plugins,
+    load_external_tools_config,
+)
+from verkt_plugins.host_ops import build_host_ops_plugin
 from verkt_plugins.kv_economics import KvCachePolicy, ProviderPrefixGuard
+from verkt_plugins.owner_keystore import McpSecretStore
 from verkt_plugins.scout_subagent import SCOUT_TOOL_NAME, ScoutSubagentRunner, scout_tool_definition
+from verkt_plugins.win_bridge import build_win_bridge_plugin
 
 VALID_BACKENDS: frozenset[str] = frozenset({
     "openai", "anthropic", "cli-gemini", "cli-claude", "cli-codex", "cli-custom", "acp-agy",
@@ -317,12 +315,8 @@ def build_backend(
             env_oauth = os.environ.get("VERKT_ACP_OAUTH_FILE", "").strip()
             resolved_oauth = env_oauth or None
         return AcpPersistentBackend(
-            resolved_bin,
-            model=model,
-            effort=validate_effort(effort),
-            oauth_token_file=resolved_oauth,
-            timeout_sec=timeout_sec,
-            max_context_tokens=max_context_tokens,
+            resolved_bin, model=model, effort=validate_effort(effort),
+            oauth_token_file=resolved_oauth, timeout_sec=timeout_sec, max_context_tokens=max_context_tokens,
         )
     if backend.startswith("cli-"):
         kind = cast(CliKind, backend[4:])
@@ -368,12 +362,8 @@ def build_mandate_provider(
         if not isinstance(issued_by, str) or not issued_by.strip():
             return None
         return OwnerMandate.sign(
-            owner_secret,
-            run_id=intent.run_id,
-            action_hash=intent.action_hash,
-            nonce=uuid.uuid4().hex,
-            issued_by=issued_by.strip(),
-            expires_at_ms=int(time.time() * 1000) + 60_000,
+            owner_secret, run_id=intent.run_id, action_hash=intent.action_hash,
+            nonce=uuid.uuid4().hex, issued_by=issued_by.strip(), expires_at_ms=int(time.time() * 1000) + 60_000,
         )
 
     return _sign_mandate
@@ -401,7 +391,71 @@ def effective_system_prompt(
             f"plugin_id='ext', tool_name=..., args=...): {', '.join(ext_names)} "
             "(call tool_search(query='ext') for exact arg schemas)."
         )
+    win_names = [str(e["tool_name"]) for e in plugin_catalog if e.get("plugin_id") == "win" and e.get("tool_name")]
+    if win_names:
+        parts.append(
+            f"Windows bridge plugin 'win' is enabled via call_plugin_tool(plugin_id='win', tool_name=..., args=...): "
+            f"{', '.join(win_names)} (RO inspection tools skip /approve; Tier-3 tools require OwnerMandate; "
+            "call tool_search(query='win') for exact arg schemas)."
+        )
     return " ".join(parts)
+
+
+def build_plugin_stack(
+    *,
+    readonly: bool = False, allow_network: bool = False, deny_paths: Sequence[str] = (),
+    enable_host_ops: bool = False, protected_units: Sequence[str] = (),
+    external_tools: Sequence[ExternalToolSpec] = (), external_tools_config: str | Path | None = None,
+    allowed_external_tools: Collection[str] | None = None, keystore: McpSecretStore | None = None,
+    enable_win_ops: bool = False, win_allowed_apps: Mapping[str, str] | None = None,
+    win_allow_cdp: bool = False, skydesk_url: str | None = None, skydesk_token: str | None = None,
+) -> tuple[list[dict[str, Any]], PluginInvoker | None, list[Callable[[], Awaitable[None]]]]:
+    """Compose host, external MCP/CLI, and Windows bridge plugins with async cleanup callbacks."""
+    for bname, bval in (
+        ("readonly", readonly), ("allow_network", allow_network),
+        ("enable_host_ops", enable_host_ops), ("enable_win_ops", enable_win_ops), ("win_allow_cdp", win_allow_cdp),
+    ):
+        if type(bval) is not bool:
+            raise ValueError(f"{bname} must be a boolean")
+    plugins_to_compose: list[tuple[str, list[dict[str, Any]], PluginInvoker]] = []
+    close_callbacks: list[Callable[[], Awaitable[None]]] = []
+    if enable_host_ops:
+        host_cat, host_inv = build_host_ops_plugin(
+            readonly=readonly, allow_network=allow_network, deny_paths=deny_paths, protected_units=protected_units,
+        )
+        plugins_to_compose.append(("host", host_cat, host_inv))
+    ext_specs = list(external_tools)
+    if external_tools_config is not None:
+        ext_specs.extend(load_external_tools_config(Path(external_tools_config), deny_paths=deny_paths))
+    if ext_specs:
+        ext_cat, ext_inv = build_external_tools_plugin(
+            ext_specs, deny_paths=deny_paths, allowed_names=allowed_external_tools, keystore=keystore,
+        )
+        close_callbacks.append(ext_inv.aclose)
+        if ext_cat:
+            plugins_to_compose.append(("ext", ext_cat, ext_inv))
+    if enable_win_ops:
+        sd_url = skydesk_url if skydesk_url is not None else (
+            os.environ.get("SKYDESK_URL", "").strip() or os.environ.get("VERKT_SKYDESK_URL", "").strip() or None
+        )
+        sd_tok = skydesk_token if skydesk_token is not None else (
+            os.environ.get("SKYDESK_TOKEN", "").strip() or os.environ.get("VERKT_SKYDESK_TOKEN", "").strip() or None
+        )
+        if sd_tok is None and keystore is not None:
+            ks_sd = keystore.resolve_env("skydesk")
+            sd_tok = (ks_sd.get("SKYDESK_TOKEN") or ks_sd.get("VERKT_MCP_SECRET_SKYDESK") or "").strip() or None
+        win_cat, win_inv = build_win_bridge_plugin(
+            enabled=True, readonly=readonly, allowed_apps=win_allowed_apps, deny_paths=deny_paths,
+            allow_cdp=win_allow_cdp, skydesk_url=sd_url, skydesk_token=sd_tok,
+            extra_secrets=keystore.secret_values() if keystore is not None else (),
+        )
+        close_callbacks.append(win_inv.aclose)
+        if win_cat:
+            plugins_to_compose.append(("win", win_cat, win_inv))
+    if not plugins_to_compose:
+        return [], None, close_callbacks
+    cat, inv = compose_plugins(plugins_to_compose)
+    return cat, inv, close_callbacks
 
 
 async def close_backend(backend: object) -> None:

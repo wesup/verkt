@@ -323,19 +323,21 @@ async def test_mcp_stdio_adapter_handshake_errors_and_timeout(tmp_path: Path) ->
         timeout_sec=1.5,
     )
     _, inv = build_external_tools_plugin([spec])
+    try:
+        rc, out = await inv("ext", "ext.demo_mcp", {"mode": "ok"})
+        assert rc == 0
+        assert out == "MCP_OK:True:run_demo:ok"
 
-    rc, out = await inv("ext", "ext.demo_mcp", {"mode": "ok"})
-    assert rc == 0
-    assert out == "MCP_OK:True:run_demo:ok"
+        rc_e, out_e = await inv("ext", "ext.demo_mcp", {"mode": "tool_err"})
+        assert rc_e == 1 and "failed_op" in out_e
 
-    rc_e, out_e = await inv("ext", "ext.demo_mcp", {"mode": "tool_err"})
-    assert rc_e == 1 and "failed_op" in out_e
+        rc_r, out_r = await inv("ext", "ext.demo_mcp", {"mode": "rpc_err"})
+        assert rc_r == 1 and "boom" in out_r
 
-    rc_r, out_r = await inv("ext", "ext.demo_mcp", {"mode": "rpc_err"})
-    assert rc_r == 1 and "boom" in out_r
-
-    rc_to, out_to = await inv("ext", "ext.demo_mcp", {"mode": "hang"})
-    assert rc_to == 124 and "timed out" in out_to
+        rc_to, out_to = await inv("ext", "ext.demo_mcp", {"mode": "hang"})
+        assert rc_to == 124 and "timed out" in out_to
+    finally:
+        await inv.aclose()
 
 
 class _TwoStepExtModel:
@@ -579,16 +581,18 @@ async def test_mcp_heavy_stderr_oversized_line_and_bool_id_ignored(tmp_path: Pat
         max_output_bytes=4096,
     )
     _, inv = build_external_tools_plugin([spec])
+    try:
+        # (a) >70 KiB stderr + (c) spoofed "id": true before real id=1
+        rc, out = await inv("ext", "ext.adv_mcp", {"mode": "ok"})
+        assert rc == 0
+        assert out == "STDERR_AND_BOOL_OK"
 
-    # (a) >70 KiB stderr + (c) spoofed "id": true before real id=1
-    rc, out = await inv("ext", "ext.adv_mcp", {"mode": "ok"})
-    assert rc == 0
-    assert out == "STDERR_AND_BOOL_OK"
-
-    # (b) Oversized stdout line (> limit) fails closed cleanly
-    rc_big, out_big = await inv("ext", "ext.adv_mcp", {"mode": "oversized"})
-    assert rc_big == 1
-    assert "exceeded maximum line size" in out_big
+        # (b) Oversized stdout line (> limit) fails closed cleanly
+        rc_big, out_big = await inv("ext", "ext.adv_mcp", {"mode": "oversized"})
+        assert rc_big == 1
+        assert "exceeded maximum line size" in out_big
+    finally:
+        await inv.aclose()
 
 
 async def test_cli_huge_stdout_capped_and_cancellation_kills_subprocesses(tmp_path: Path) -> None:

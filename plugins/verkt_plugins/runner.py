@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from verkt.aci.code_exec import CodeExecRunner
-from verkt.aci.primitives import AciPrimitives, PluginInvoker
+from verkt.aci.primitives import AciPrimitives
 from verkt.aci.stop_gate import AstStopGate
 from verkt.domain.models import (
     ContentBlock,
@@ -31,7 +31,6 @@ from verkt.domain.security import norm_path
 from verkt.kernel.engine import KernelEngine
 from verkt.kernel.ports import KernelDeps, RunRequest, TurnControl
 from verkt.kernel.recovery import recover_all_orphaned_runs
-from verkt.sandbox.factory import select_sandbox
 from verkt.security.mandate import OwnerKeyStore
 from verkt.security.pep import CorePolicyEnforcementPoint
 from verkt.security.sanitizer import sanitize_untrusted_input
@@ -45,14 +44,8 @@ from verkt.storage.stores import (
     SqliteToolIntentStore,
 )
 from verkt_plugins.backend_acp import VALID_EFFORTS, EffortLevel, validate_effort
-from verkt_plugins.external_tools import (
-    ExternalToolSpec,
-    build_external_tools_plugin,
-    compose_plugins,
-    load_external_tools_config,
-)
+from verkt_plugins.external_tools import ExternalToolSpec
 from verkt_plugins.fallback_cooldown import PurposeModelRouter, SqliteCircuitBreaker
-from verkt_plugins.host_ops import build_host_ops_plugin
 from verkt_plugins.kv_economics import (
     IterationBudgetController,
     KvCachePolicy,
@@ -73,10 +66,12 @@ from verkt_plugins.runner_adapters import (
     build_backend,
     build_grant,
     build_mandate_provider,
+    build_plugin_stack,
     close_backend,
     effective_system_prompt,
     workspace_hash,
 )
+from verkt_plugins.sandbox_platforms import select_platform_sandbox
 from verkt_plugins.scout_subagent import ScoutSubagentRunner
 from verkt_plugins.worktree_pool import EphemeralWorktreePool, WorktreeLease
 
@@ -145,6 +140,7 @@ async def run_agent_task(
     max_context_tokens: int = 128_000,
     allow_network: bool = False,
     enable_host_ops: bool = False,
+    enable_win_ops: bool = False,
     host_deny_paths: Sequence[str] = (),
     protected_units: Sequence[str] = (),
     external_tools: Sequence[ExternalToolSpec] = (),
@@ -200,7 +196,7 @@ async def run_agent_task(
     os.chmod(st_dir, 0o700)
 
     owner_secret = OwnerKeyStore(st_dir / "owner.key", forbidden_workspace=ws).load_or_create()
-    sandbox = select_sandbox(require_verified=True)
+    sandbox, _sandbox_info = select_platform_sandbox(require_verified=True)
     owns_backend = model_backend is None
     active_backend: ModelBackend = (
         _build_backend(
@@ -225,29 +221,16 @@ async def run_agent_task(
     active_db: SqliteEngine | None = db
     wt_pool: EphemeralWorktreePool | None = None
     wt_lease: WorktreeLease | None = None
+    plugin_closers: list[Callable[[], Awaitable[None]]] = []
     tracer = JsonlSpanTracer(span_log) if span_log is not None else None
     try:
-        plugin_catalog: list[dict[str, Any]] = []
-        plugin_invoker: PluginInvoker | None = None
         effective_deny = (*host_deny_paths, str(st_dir))
-        plugins_to_compose: list[tuple[str, list[dict[str, Any]], PluginInvoker]] = []
-        if enable_host_ops:
-            host_cat, host_inv = build_host_ops_plugin(
-                readonly=readonly, allow_network=allow_network,
-                deny_paths=effective_deny, protected_units=protected_units,
-            )
-            plugins_to_compose.append(("host", host_cat, host_inv))
-        ext_specs = list(external_tools)
-        if external_tools_config is not None:
-            ext_specs.extend(load_external_tools_config(Path(external_tools_config), deny_paths=effective_deny))
-        if ext_specs:
-            ext_cat, ext_inv = build_external_tools_plugin(
-                ext_specs, deny_paths=effective_deny, allowed_names=allowed_external_tools,
-            )
-            if ext_cat:
-                plugins_to_compose.append(("ext", ext_cat, ext_inv))
-        if plugins_to_compose:
-            plugin_catalog, plugin_invoker = compose_plugins(plugins_to_compose)
+        plugin_catalog, plugin_invoker, plugin_closers = build_plugin_stack(
+            readonly=readonly, allow_network=allow_network, deny_paths=effective_deny,
+            enable_host_ops=enable_host_ops, protected_units=protected_units,
+            external_tools=external_tools, external_tools_config=external_tools_config,
+            allowed_external_tools=allowed_external_tools, enable_win_ops=enable_win_ops,
+        )
 
         mandate_provider = _build_mandate_provider(owner_secret, mandate_approver)
         eff_prompt = _effective_system_prompt(system_prompt, plugin_catalog)
@@ -393,6 +376,9 @@ async def run_agent_task(
             "error_detail": result.error_detail,
         }
     finally:
+        for close_cb in plugin_closers:
+            with contextlib.suppress(Exception):
+                await close_cb()
         if wt_pool is not None and wt_lease is not None:
             with contextlib.suppress(Exception):
                 await wt_pool.cleanup(wt_lease)
@@ -423,6 +409,7 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     p.add_argument("--readonly", action="store_true", help="Restrict workspace grant to read-only.")
     p.add_argument("--allow-network", action="store_true", help="Allow network access (default False).")
     p.add_argument("--enable-host-ops", action="store_true", help="Enable Sovereign Host Ops plugin (default False).")
+    p.add_argument("--enable-win-ops", action="store_true", help="Enable Windows/WSL2 bridge plugin (default False).")
     p.add_argument("--external-tools-config", default=None, help="Optional SkillGuard-guarded external tools JSON.")
     p.add_argument("--stop-gate", action="store_true", default=None, help="Force AST stop-gate verification.")
     p.add_argument("--review", action="store_true", help="Enable adversarial RO review loop (default 2 rounds).")
@@ -451,8 +438,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 reviewer_effort=cast(EffortLevel | None, args.reviewer_effort),
                 readonly=bool(args.readonly), stop_gate=args.stop_gate, timeout_sec=float(args.timeout),
                 allow_network=bool(args.allow_network), enable_host_ops=bool(args.enable_host_ops),
-                external_tools_config=args.external_tools_config, max_review_rounds=review_rounds,
-                use_worktree=bool(args.worktree), enable_scout=bool(args.enable_scout),
+                enable_win_ops=bool(args.enable_win_ops), external_tools_config=args.external_tools_config,
+                max_review_rounds=review_rounds, use_worktree=bool(args.worktree), enable_scout=bool(args.enable_scout),
                 enable_critic_probes=bool(args.critic_probes), cache_ttl_sec=float(args.cache_ttl_sec),
                 span_log=args.span_log,
             ),

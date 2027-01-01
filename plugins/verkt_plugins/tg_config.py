@@ -104,6 +104,7 @@ class TelegramConfig:
     api_base: str = "https://api.telegram.org"
     poll_timeout_sec: int = 25
     enable_host_ops: bool = False
+    enable_win_ops: bool = False
     allow_network: bool = False
     deny_paths: tuple[str, ...] = ()
     protected_units: tuple[str, ...] = ()
@@ -144,6 +145,7 @@ class TelegramConfig:
             ("readonly", self.readonly),
             ("stop_gate", self.stop_gate),
             ("enable_host_ops", self.enable_host_ops),
+            ("enable_win_ops", self.enable_win_ops),
             ("allow_network", self.allow_network),
             ("enable_bg_jobs", self.enable_bg_jobs),
         ):
@@ -356,7 +358,7 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         p.add_argument(flag, default=None)
     p.add_argument("--effort", default=None, choices=tuple(sorted(VALID_EFFORTS)))
     p.add_argument("--max-review-rounds", type=int, default=0)
-    for flag in ("--readonly", "--no-stop-gate", "--enable-host-ops", "--allow-network"):
+    for flag in ("--readonly", "--no-stop-gate", "--enable-host-ops", "--enable-win-ops", "--allow-network"):
         p.add_argument(flag, action="store_true")
     p.add_argument("--deny-path", action="append", default=[])
     p.add_argument("--protected-unit", action="append", default=[])
@@ -397,6 +399,7 @@ def build_config_from_cli(argv: Sequence[str] | None) -> tuple[TelegramConfig, s
         stop_gate=not bool(args.no_stop_gate),
         timeout_sec=float(args.timeout),
         enable_host_ops=bool(args.enable_host_ops),
+        enable_win_ops=bool(args.enable_win_ops),
         allow_network=bool(args.allow_network),
         deny_paths=tuple(args.deny_path),
         protected_units=tuple(args.protected_unit),
