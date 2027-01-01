@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import inspect
 import os
@@ -39,6 +40,7 @@ from verkt.domain.models import (
 )
 from verkt.domain.protocols import ModelBackend
 from verkt.domain.security import ExecutionGrant, OwnerMandate
+from verkt.kernel.engine import KernelEngine
 from verkt.kernel.ports import (
     ContextCompactionOutcome,
     ContextDoomOutcome,
@@ -51,6 +53,8 @@ from verkt.security.sanitizer import clean_cut_redact
 from verkt.storage.stores import SqliteArtifactStore
 from verkt_plugins.backend_acp import AcpPersistentBackend, EffortLevel, validate_effort
 from verkt_plugins.backend_cli import CliKind, CliSubscriptionBackend
+from verkt_plugins.kv_economics import KvCachePolicy, ProviderPrefixGuard
+from verkt_plugins.scout_subagent import SCOUT_TOOL_NAME, ScoutSubagentRunner, scout_tool_definition
 
 VALID_BACKENDS: frozenset[str] = frozenset({
     "openai", "anthropic", "cli-gemini", "cli-claude", "cli-codex", "cli-custom", "acp-agy",
@@ -65,7 +69,7 @@ DEFAULT_SYSTEM_PROMPT = (
 
 
 class RunnerToolAdapter:
-    """Wires AciPrimitives + CodeExecRunner to ToolExecutionPort without blocking event loop."""
+    """Wires AciPrimitives + CodeExecRunner + optional ScoutSubagentRunner to ToolExecutionPort."""
 
     def __init__(
         self,
@@ -73,16 +77,73 @@ class RunnerToolAdapter:
         code_exec: CodeExecRunner,
         *,
         plugin_catalog: Sequence[dict[str, Any]] = (),
+        scout_runner: ScoutSubagentRunner | None = None,
+        engine_getter: Callable[[], KernelEngine] | None = None,
+        root_run_id: str | None = None,
     ) -> None:
         self._primitives = primitives
         self._code_exec = code_exec
         self._plugin_catalog = tuple(plugin_catalog)
+        self._scout_runner = scout_runner
+        self._engine_getter = engine_getter
+        self._bound_engine: KernelEngine | None = None
+        self._root_run_id = root_run_id
+
+    def bind_engine(self, engine: KernelEngine) -> None:
+        self._bound_engine = engine
 
     def repair_args(self, raw: str) -> dict[str, Any]:
         return repair_tool_args(raw)
 
     def classify(self, tool_name: str, args: dict[str, Any], workspace_root: str) -> tuple[RiskTier, tuple[str, ...]]:
+        if tool_name == SCOUT_TOOL_NAME and self._scout_runner is not None:
+            return RiskTier.RO, ()
         return classify_tool_call(tool_name, args, workspace_root, plugin_catalog=self._plugin_catalog)
+
+    async def _execute_scout(
+        self,
+        intent: ToolIntent,
+        args: dict[str, Any],
+        *,
+        grant: ExecutionGrant,
+        cwd: str,
+        cancel_event: threading.Event | None,
+    ) -> ToolExecOutcome:
+        if self._scout_runner is None:
+            raise VerktError("spawn_subagent is not enabled")
+        engine = self._bound_engine or (self._engine_getter() if self._engine_getter is not None else None)
+        if engine is None:
+            raise VerktError("KernelEngine is not bound for spawn_subagent")
+
+        async_cancel: asyncio.Event | None = None
+        watcher: asyncio.Task[None] | None = None
+        if cancel_event is not None:
+            async_cancel = asyncio.Event()
+            if cancel_event.is_set():
+                async_cancel.set()
+            else:
+                async def _poll(tev: threading.Event, aev: asyncio.Event) -> None:
+                    while not tev.is_set():
+                        await asyncio.sleep(0.05)
+                    aev.set()
+
+                watcher = asyncio.create_task(_poll(cancel_event, async_cancel))
+        try:
+            return await self._scout_runner.run(
+                engine,
+                parent_run_id=intent.run_id,
+                root_run_id=self._root_run_id or intent.run_id,
+                parent_grant=grant,
+                parent_taint=intent.taint_at_call,
+                cwd=Path(cwd),
+                raw_args=args,
+                cancel_event=async_cancel,
+            )
+        finally:
+            if watcher is not None:
+                watcher.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await watcher
 
     async def execute(
         self,
@@ -94,6 +155,8 @@ class RunnerToolAdapter:
         dispatch_subcall: Callable[[str, str, dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
         cancel_event: threading.Event | None = None,
     ) -> ToolExecOutcome:
+        if intent.tool_name == SCOUT_TOOL_NAME:
+            return await self._execute_scout(intent, args, grant=grant, cwd=cwd, cancel_event=cancel_event)
         if intent.tool_name == "file":
             res = await asyncio.to_thread(
                 self._primitives.execute_file, FileArgs.model_validate(args), grant=grant, workspace_root=cwd,
@@ -135,7 +198,7 @@ class RunnerToolAdapter:
 
 
 class RunnerContextAdapter:
-    """Wires FrozenPrefix + ContextBuilder + OutputOffloader + DoomLoopBreaker to ContextPort."""
+    """Wires FrozenPrefix + ContextBuilder + OutputOffloader + DoomLoopBreaker + KV policy/guard."""
 
     def __init__(
         self,
@@ -143,17 +206,28 @@ class RunnerContextAdapter:
         max_context_tokens: int = 128_000,
         *,
         system_prompt: str | None = None,
+        scout_runner: ScoutSubagentRunner | None = None,
+        kv_policy: KvCachePolicy | None = None,
+        prefix_guard: ProviderPrefixGuard | None = None,
     ) -> None:
-        self._tools = core_tool_schemas()
+        tools = list(core_tool_schemas())
+        if scout_runner is not None:
+            tools.append(scout_tool_definition())
+        self._tools: tuple[dict[str, Any], ...] = tuple(tools)
         instructions = (
             system_prompt.strip()
             if (isinstance(system_prompt, str) and system_prompt.strip())
             else DEFAULT_SYSTEM_PROMPT
         )
         self._prefix = build_frozen_prefix(core_instructions=instructions, tools=self._tools)
-        self._builder = ContextBuilder(max_context_tokens=max_context_tokens)
+        compaction_ratio = kv_policy.soft_ratio if kv_policy is not None else 0.75
+        self._builder = ContextBuilder(max_context_tokens=max_context_tokens, compaction_ratio=compaction_ratio)
+        self._max_context_tokens = max_context_tokens
         self._offloader = OutputOffloader(artifact_store, redactor=clean_cut_redact)
         self._doom = DoomLoopBreaker(window_size=16, repeat_limit=3, readonly_repeat_limit=4)
+        self._kv_policy = kv_policy
+        self._prefix_guard = prefix_guard
+        self._last_call_mono: float | None = None
 
     @property
     def prefix_hash(self) -> str:
@@ -166,12 +240,25 @@ class RunnerContextAdapter:
     def build_request(
         self, timeline: Sequence[dict[str, Any]], ephemeral_tail: Sequence[str],
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+        if self._prefix_guard is not None:
+            snap = self._prefix_guard.describe_provider_prefix(
+                self._prefix.system_text, self._prefix.pinned_memory_text, self._tools,
+            )
+            self._prefix_guard.assert_prefix_stable(snap)
+        self._last_call_mono = time.monotonic()
         return self._builder.build_request(self._prefix, timeline, ephemeral_tail)
 
     def check_compaction(
         self, timeline: Sequence[dict[str, Any]], current_epoch: int,
     ) -> ContextCompactionOutcome:
         plan = self._builder.check_compaction(self._prefix, timeline, current_epoch)
+        if self._kv_policy is not None:
+            do_compact, _reason = self._kv_policy.should_compact(
+                plan.estimated_tokens, self._max_context_tokens, last_call_mono=self._last_call_mono,
+            )
+            if not do_compact:
+                turns_copy = [dict(t) for t in timeline]
+                return ContextCompactionOutcome(False, current_epoch, turns_copy, plan.estimated_tokens)
         return ContextCompactionOutcome(plan.needed, plan.next_epoch, plan.compacted_turns, plan.estimated_tokens)
 
     async def offload(
@@ -332,14 +419,21 @@ def build_grant(
     readonly: bool,
     enable_host_ops: bool = False,
     has_plugins: bool = False,
+    enable_scout: bool = False,
+    extra_ro_paths: Sequence[str] = (),
     allow_network: bool,
     max_review_rounds: int = 0,
 ) -> ExecutionGrant:
-    allowed = ALLOWED_TOOLS | frozenset({"call_plugin_tool"}) if (enable_host_ops or has_plugins) else ALLOWED_TOOLS
+    allowed = ALLOWED_TOOLS
+    if enable_host_ops or has_plugins:
+        allowed = allowed | frozenset({"call_plugin_tool"})
+    if enable_scout:
+        allowed = allowed | frozenset({SCOUT_TOOL_NAME})
+    ro_paths = tuple(dict.fromkeys([str(ws), *extra_ro_paths]))
     budget_multiplier = 1 + max(0, max_review_rounds)
     return ExecutionGrant(
         grant_id=f"run-{run_id[:8]}", workspace_root=str(ws),
-        ro_paths=(str(ws),), rw_paths=() if readonly else (str(ws),),
+        ro_paths=ro_paths, rw_paths=() if readonly else (str(ws),),
         allowed_tools=allowed, allow_network=allow_network, require_verified_sandbox=True,
         budget_tokens_limit=250_000 * budget_multiplier,
         budget_usd_limit=1.00 * budget_multiplier,

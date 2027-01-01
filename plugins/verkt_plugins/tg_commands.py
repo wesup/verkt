@@ -19,6 +19,7 @@ from verkt.storage.engine import SqliteEngine
 from verkt.storage.stores import SqliteSecurityAuditStore
 from verkt_plugins.bg_jobs import BackgroundJobWorker, BgJobStore
 from verkt_plugins.host_ops import is_denied_host_path
+from verkt_plugins.observability import handle_observability_cmd
 from verkt_plugins.profile_topics import (
     TopicProfile,
     TopicsRegistry,
@@ -67,6 +68,7 @@ class CommandContext:
     schedules: ScheduleStore | None = None
     bg_worker: BackgroundJobWorker | None = None
     ensure_session_id: Callable[[SessionKey], Awaitable[str]] | None = None
+    db: SqliteEngine | None = None
 
 
 def validate_ws_override(
@@ -331,7 +333,7 @@ async def handle_command(
             "/ro · /rw · /steer <text> · /cancel · /reset\n"
             "/bg <prompt> · /jobs [cancel <id>] · /schedule [list|add|once|del]\n"
             "/approve <id> · /deny <id>\n/remember <key> = <value> · /memory [query]\n"
-            "/dream · /rollback <dream_id> · /gate"
+            "/dream · /rollback <dream_id> · /gate · /cost [24h|7d|all] · /metrics [24h|7d|all]"
         )
     if cmd == "/topic":
         return handle_topic_cmd(ctx)
@@ -339,6 +341,10 @@ async def handle_command(
         return handle_state_cmd(ctx, arg)
     if cmd == "/status":
         return await _handle_status(ctx, skey)
+    if cmd in ("/cost", "/metrics"):
+        raw_sid = ctx.session_ids.get(skey)
+        sid = raw_sid if (isinstance(raw_sid, str) and raw_sid.strip() and "\x00" not in raw_sid) else None
+        return await handle_observability_cmd(cmd, arg, ctx.db, session_id=sid)
     if cmd in ("/approve", "/deny"):
         return ctx.approvals.resolve(skey, arg, approve=(cmd == "/approve"), uid=uid)
     if cmd == "/cancel":

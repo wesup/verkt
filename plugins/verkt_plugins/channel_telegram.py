@@ -314,6 +314,7 @@ class TelegramChannelBot:
             schedules=self._schedules if self._cfg.enable_bg_jobs else None,
             bg_worker=self._bg_worker,
             ensure_session_id=self._ensure_session_id,
+            db=self._db,
         )
         return await handle_command(ctx, cmd, arg, uid=uid, chat_id=chat_id, skey=skey)
 

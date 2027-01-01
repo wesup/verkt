@@ -10,7 +10,8 @@ from pathlib import Path
 
 import verkt
 
-_DELEGATES = {"run": "verkt_plugins.runner", "mcp": "verkt_plugins.mcp_server"}
+_DELEGATES = {"run": "verkt_plugins.runner", "mcp": "verkt_plugins.mcp_server",
+              "harvest": "verkt_plugins.self_learning", "gc": "verkt_plugins.gc_maintenance"}
 
 
 def _check_path(raw: str, *, want_dir: bool = False) -> Path:
@@ -35,9 +36,8 @@ def _build_parser() -> argparse.ArgumentParser:
         sp.add_argument(opt, required=True)
     for sp, opt, val in ((gt, "--base", "HEAD"), (rec, "--query", ""), (srv, "--db", None)):
         sp.add_argument(opt, default=val)
-    ints = ((rec, "--limit", 8), (rec, "--as-of-valid", None), (rec, "--as-of-tx", None), (aud, "--limit", 50))
-    for sp, opt, d in ints:
-        sp.add_argument(opt, type=int, default=d)
+    for s, o, d in ((rec, "--limit", 8), (rec, "--as-of-valid", None), (rec, "--as-of-tx", None), (aud, "--limit", 50)):
+        s.add_argument(o, type=int, default=d)
     rec.add_argument("--include-quarantined", action="store_true")
     return p
 

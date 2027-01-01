@@ -12,6 +12,7 @@ from verkt.kernel.ports import (
     RunRequest,
     RunResult,
     RunSessionStore,
+    StepBudgetPolicy,
     ToolExecOutcome,
     ToolExecutionPort,
     TurnControl,
@@ -22,6 +23,6 @@ from verkt.kernel.recovery import ORPHAN_CONTENT, RecoveryReport, recover_all_or
 __all__ = [
     "ContextCompactionOutcome", "ContextDoomOutcome", "ContextOffloadOutcome", "ContextPort", "KernelDeps",
     "KernelEngine", "ORPHAN_CONTENT", "RecoveryReport", "RunRequest", "RunResult", "RunSessionStore",
-    "ToolExecOutcome", "ToolExecutionPort", "TurnControl", "TurnHooks",
+    "StepBudgetPolicy", "ToolExecOutcome", "ToolExecutionPort", "TurnControl", "TurnHooks",
     "recover_all_orphaned_runs", "recover_orphaned_intents",
 ]

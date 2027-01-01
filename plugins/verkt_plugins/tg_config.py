@@ -25,7 +25,8 @@ from verkt_plugins.runner import VALID_BACKENDS, BackendName
 
 NAMESPACE = "telegram"
 CONTROL_CMDS = frozenset({
-    "/approve", "/deny", "/cancel", "/steer", "/bg", "/jobs", "/schedule", "/start", "/help", "/status", "/topic",
+    "/approve", "/deny", "/cancel", "/steer", "/bg", "/jobs", "/schedule",
+    "/start", "/help", "/status", "/topic", "/cost", "/metrics",
 })
 VALID_STT_BACKENDS = frozenset({"auto", "faster_whisper", "openai_api", "none"})
 SttBackendName = Literal["auto", "faster_whisper", "openai_api", "none"]

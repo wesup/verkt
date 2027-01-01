@@ -8,17 +8,9 @@ from collections.abc import Sequence
 from typing import cast
 
 from verkt.domain.models import MemoryFact, MemoryQuery, TrustLevel, VerktError
-from verkt.memory.fts import (
-    DbExecutor,
-    SourceKind,
-    require_no_nul_str,
-    require_nonempty_str,
-    require_strict_pos_int,
-    row_to_fact,
-    sanitize_fts5_query,
-)
+from verkt.memory import fts
 
-_DbExecutor = DbExecutor
+_DbExecutor = fts.DbExecutor
 _MAX_RECALL_LIMIT = 1000
 
 _INSERT_SQL = (
@@ -72,26 +64,18 @@ def _upsert_trusted_sync(conn: sqlite3.Connection, fact: MemoryFact) -> str:
     conn.execute("UPDATE memory_facts SET tx_to_ms = ? WHERE fact_id = ?", (tx_now_ms, r0_id))
 
     if fact.valid_from_ms > r0_valid_from:
-        _insert_fact(
-            conn,
-            MemoryFact(
-                fact_id=uuid.uuid4().hex, namespace=fact.namespace, entity_key=fact.entity_key,
-                value_text=str(r0["value_text"]), source_kind=cast(SourceKind, str(r0["source_kind"])),
-                provenance_ref=str(r0["provenance_ref"]), trust_level=TrustLevel.TRUSTED,
-                valid_from_ms=r0_valid_from, valid_to_ms=fact.valid_from_ms,
-                tx_from_ms=tx_now_ms, tx_to_ms=None, supersedes_id=r0_id, confidence=float(r0["confidence"]),
-            ),
-        )
+        _insert_fact(conn, MemoryFact(
+            fact_id=uuid.uuid4().hex, namespace=fact.namespace, entity_key=fact.entity_key,
+            value_text=str(r0["value_text"]), source_kind=cast(fts.SourceKind, str(r0["source_kind"])),
+            provenance_ref=str(r0["provenance_ref"]), trust_level=TrustLevel.TRUSTED,
+            valid_from_ms=r0_valid_from, valid_to_ms=fact.valid_from_ms,
+            tx_from_ms=tx_now_ms, tx_to_ms=None, supersedes_id=r0_id, confidence=float(r0["confidence"])))
 
-    _insert_fact(
-        conn,
-        MemoryFact(
-            fact_id=fact.fact_id, namespace=fact.namespace, entity_key=fact.entity_key,
-            value_text=fact.value_text, source_kind=fact.source_kind, provenance_ref=fact.provenance_ref,
-            trust_level=TrustLevel.TRUSTED, valid_from_ms=fact.valid_from_ms, valid_to_ms=fact.valid_to_ms,
-            tx_from_ms=tx_now_ms, tx_to_ms=None, supersedes_id=r0_id, confidence=fact.confidence,
-        ),
-    )
+    _insert_fact(conn, MemoryFact(
+        fact_id=fact.fact_id, namespace=fact.namespace, entity_key=fact.entity_key,
+        value_text=fact.value_text, source_kind=fact.source_kind, provenance_ref=fact.provenance_ref,
+        trust_level=TrustLevel.TRUSTED, valid_from_ms=fact.valid_from_ms, valid_to_ms=fact.valid_to_ms,
+        tx_from_ms=tx_now_ms, tx_to_ms=None, supersedes_id=r0_id, confidence=fact.confidence))
     return fact.fact_id
 
 
@@ -104,14 +88,14 @@ class BitemporalMemoryStore:
     async def upsert(self, fact: MemoryFact) -> str:
         for k, v in (("fact_id", fact.fact_id), ("namespace", fact.namespace),
                      ("entity_key", fact.entity_key), ("provenance_ref", fact.provenance_ref)):
-            require_nonempty_str(k, v)
-        require_no_nul_str("value_text", fact.value_text)
-        require_strict_pos_int("valid_from_ms", fact.valid_from_ms)
-        require_strict_pos_int("tx_from_ms", fact.tx_from_ms)
+            fts.require_nonempty_str(k, v)
+        fts.require_no_nul_str("value_text", fact.value_text)
+        fts.require_strict_pos_int("valid_from_ms", fact.valid_from_ms)
+        fts.require_strict_pos_int("tx_from_ms", fact.tx_from_ms)
         if fact.valid_to_ms is not None:
-            require_strict_pos_int("valid_to_ms", fact.valid_to_ms)
+            fts.require_strict_pos_int("valid_to_ms", fact.valid_to_ms)
         if fact.tx_to_ms is not None:
-            require_strict_pos_int("tx_to_ms", fact.tx_to_ms)
+            fts.require_strict_pos_int("tx_to_ms", fact.tx_to_ms)
             raise ValueError("Cannot upsert a fact with tx_to_ms already set")
 
         def _op(conn: sqlite3.Connection) -> str:
@@ -123,33 +107,33 @@ class BitemporalMemoryStore:
         return await self._db.run_write(_op)
 
     async def recall(self, query: MemoryQuery) -> Sequence[MemoryFact]:
-        ns = require_nonempty_str("namespace", query.namespace)
+        ns = fts.require_nonempty_str("namespace", query.namespace)
         if not isinstance(cast(object, query.query_text), str):
             raise ValueError("query_text must be a string")
         if type(query.include_quarantined) is not bool:
             raise ValueError("include_quarantined must be a bool")
-        limit = require_strict_pos_int("limit", query.limit)
+        limit = fts.require_strict_pos_int("limit", query.limit)
         if limit > _MAX_RECALL_LIMIT:
             raise ValueError(f"limit must be <= {_MAX_RECALL_LIMIT}, got {limit}")
-        v_ms = None if query.as_of_valid_ms is None else require_strict_pos_int("as_of_valid_ms", query.as_of_valid_ms)
-        t_ms = None if query.as_of_tx_ms is None else require_strict_pos_int("as_of_tx_ms", query.as_of_tx_ms)
+        v_ms = (None if query.as_of_valid_ms is None
+                else fts.require_strict_pos_int("as_of_valid_ms", query.as_of_valid_ms))
+        t_ms = None if query.as_of_tx_ms is None else fts.require_strict_pos_int("as_of_tx_ms", query.as_of_tx_ms)
 
         base: tuple[object, ...] = (
-            ns, 1 if query.include_quarantined else 0, t_ms, t_ms, t_ms, t_ms, v_ms, v_ms, v_ms, v_ms,
-        )
+            ns, 1 if query.include_quarantined else 0, t_ms, t_ms, t_ms, t_ms, v_ms, v_ms, v_ms, v_ms)
         if query.query_text.strip():
-            fts_q = sanitize_fts5_query(query.query_text)
+            fts_q = fts.sanitize_fts5_query(query.query_text)
             if not fts_q:
                 return ()
             sql, params = _RECALL_FTS_SQL, (fts_q, *base, limit)
         else:
             sql, params = _RECALL_SCAN_SQL, (*base, limit)
 
-        return await self._db.run_read(lambda c: tuple(row_to_fact(r) for r in c.execute(sql, params).fetchall()))
+        return await self._db.run_read(lambda c: tuple(fts.row_to_fact(r) for r in c.execute(sql, params).fetchall()))
 
     async def promote_quarantined(self, fact_id: str, *, now_ms: int) -> str:
-        clean_id = require_nonempty_str("fact_id", fact_id)
-        ts = require_strict_pos_int("now_ms", now_ms)
+        clean_id = fts.require_nonempty_str("fact_id", fact_id)
+        ts = fts.require_strict_pos_int("now_ms", now_ms)
 
         def _op(conn: sqlite3.Connection) -> str:
             qrow = conn.execute(
@@ -164,7 +148,7 @@ class BitemporalMemoryStore:
             conn.execute("UPDATE memory_facts SET tx_to_ms = ? WHERE fact_id = ?", (tx_now, clean_id))
             promoted = MemoryFact(
                 fact_id=uuid.uuid4().hex, namespace=str(qrow["namespace"]), entity_key=str(qrow["entity_key"]),
-                value_text=str(qrow["value_text"]), source_kind=cast(SourceKind, str(qrow["source_kind"])),
+                value_text=str(qrow["value_text"]), source_kind=cast(fts.SourceKind, str(qrow["source_kind"])),
                 provenance_ref=str(qrow["provenance_ref"]), trust_level=TrustLevel.TRUSTED,
                 valid_from_ms=int(qrow["valid_from_ms"]),
                 valid_to_ms=None if qrow["valid_to_ms"] is None else int(qrow["valid_to_ms"]),
