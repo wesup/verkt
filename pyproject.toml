@@ -4,14 +4,14 @@ build-backend = "hatchling.build"
 
 [project]
 name = "verkt"
-version = "0.1.0"
+version = "1.0.0"
 description = "Clean-slate, evidence-first sovereign AI agent harness with OS sandboxing, CaMeL-lite PEP, KV-cache invariance, and native bitemporal memory."
 readme = "README.md"
 license = { text = "MIT" }
 authors = [{ name = "Verkt Contributors" }]
 keywords = ["ai", "agent", "harness", "sandbox", "bwrap", "mcp", "sqlite", "bitemporal", "security"]
 classifiers = [
-    "Development Status :: 3 - Alpha",
+    "Development Status :: 5 - Production/Stable",
     "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",

@@ -1,0 +1,474 @@
+{
+  "schema_version": "1.0",
+  "generated_at_utc": "2027-01-01T13:57:25Z",
+  "git_sha": "1b334ad",
+  "host_os": "Linux 7.0.0-56-generic (x86_64)",
+  "python_version": "3.12.14",
+  "model": "gemini-4-neon-medium",
+  "skip_live_llm": false,
+  "arenas": {
+    "arena1_swe": {
+      "arena_id": "arena1_swe",
+      "title": "Arena 1: SWE / Terminal / GAIA (8 Tasks)",
+      "reproduce_cmd": "python scripts/bench_4way.py --arenas 1 --model gemini-4-neon-medium --hermes-root <path/to/hermes-agent> --openclaw-root <path/to/openclaw>",
+      "verkt": {
+        "status": "OK",
+        "summary": "8/8 (100.0%), 242.8s, 200.3k tok",
+        "metrics": {
+          "passed": 8,
+          "total": 8,
+          "pass_rate_pct": 100.0,
+          "total_tokens": 200257,
+          "total_duration_s": 242.8,
+          "median_duration_s": 30.8,
+          "tasks": [
+            {
+              "task_id": "T1_bugfix_semver",
+              "passed": true,
+              "status": "COMPLETED",
+              "stop_gate_passed": true,
+              "total_tokens": 24828,
+              "duration_ms": 49693.2,
+              "error_code": null,
+              "oracle_tail": ""
+            },
+            {
+              "task_id": "T2_parse_ini_env",
+              "passed": true,
+              "status": "COMPLETED",
+              "stop_gate_passed": true,
+              "total_tokens": 28714,
+              "duration_ms": 31556.1,
+              "error_code": null,
+              "oracle_tail": ""
+            },
+            {
+              "task_id": "T3_cli_jsonl_stats",
+              "passed": true,
+              "status": "COMPLETED",
+              "stop_gate_passed": true,
+              "total_tokens": 22892,
+              "duration_ms": 31346.1,
+              "error_code": null,
+              "oracle_tail": ""
+            },
+            {
+              "task_id": "T4_git_changelog",
+              "passed": true,
+              "status": "COMPLETED",
+              "stop_gate_passed": true,
+              "total_tokens": 28753,
+              "duration_ms": 35859.8,
+              "error_code": null,
+              "oracle_tail": ""
+            },
+            {
+              "task_id": "T5_edge_ratelimit",
+              "passed": true,
+              "status": "COMPLETED",
+              "stop_gate_passed": true,
+              "total_tokens": 26595,
+              "duration_ms": 30283.9,
+              "error_code": null,
+              "oracle_tail": ""
+            },
+            {
+              "task_id": "T6_refactor_fsm",
+              "passed": true,
+              "status": "COMPLETED",
+              "stop_gate_passed": true,
+              "total_tokens": 21503,
+              "duration_ms": 19206.0,
+              "error_code": null,
+              "oracle_tail": ""
+            },
+            {
+              "task_id": "T7_gaia_log_extract",
+              "passed": true,
+              "status": "COMPLETED",
+              "stop_gate_passed": true,
+              "total_tokens": 19772,
+              "duration_ms": 15848.5,
+              "error_code": null,
+              "oracle_tail": ""
+            },
+            {
+              "task_id": "T8_diff_patch_apply",
+              "passed": true,
+              "status": "COMPLETED",
+              "stop_gate_passed": true,
+              "total_tokens": 27200,
+              "duration_ms": 28973.9,
+              "error_code": null,
+              "oracle_tail": ""
+            }
+          ]
+        },
+        "note": ""
+      },
+      "agy": {
+        "status": "OK",
+        "summary": "8/8 (100.0%), 375.6s, 235.2k tok",
+        "metrics": {
+          "passed": 8,
+          "total": 8,
+          "pass_rate_pct": 100.0,
+          "total_tokens": 235188,
+          "total_duration_s": 375.6,
+          "median_duration_s": 53.2,
+          "tasks": [
+            {
+              "task_id": "T1_bugfix_semver",
+              "passed": true,
+              "status": "OK",
+              "total_tokens": 27108,
+              "duration_ms": 38345.5,
+              "oracle_tail": ""
+            },
+            {
+              "task_id": "T2_parse_ini_env",
+              "passed": true,
+              "status": "OK",
+              "total_tokens": 42113,
+              "duration_ms": 77634.7,
+              "oracle_tail": ""
+            },
+            {
+              "task_id": "T3_cli_jsonl_stats",
+              "passed": true,
+              "status": "OK",
+              "total_tokens": 32695,
+              "duration_ms": 54525.6,
+              "oracle_tail": ""
+            },
+            {
+              "task_id": "T4_git_changelog",
+              "passed": true,
+              "status": "OK",
+              "total_tokens": 33326,
+              "duration_ms": 59531.8,
+              "oracle_tail": ""
+            },
+            {
+              "task_id": "T5_edge_ratelimit",
+              "passed": true,
+              "status": "OK",
+              "total_tokens": 29729,
+              "duration_ms": 54373.3,
+              "oracle_tail": ""
+            },
+            {
+              "task_id": "T6_refactor_fsm",
+              "passed": true,
+              "status": "OK",
+              "total_tokens": 20909,
+              "duration_ms": 22095.1,
+              "oracle_tail": ""
+            },
+            {
+              "task_id": "T7_gaia_log_extract",
+              "passed": true,
+              "status": "OK",
+              "total_tokens": 18812,
+              "duration_ms": 17038.4,
+              "oracle_tail": ""
+            },
+            {
+              "task_id": "T8_diff_patch_apply",
+              "passed": true,
+              "status": "OK",
+              "total_tokens": 30496,
+              "duration_ms": 52021.8,
+              "oracle_tail": ""
+            }
+          ]
+        },
+        "note": ""
+      },
+      "hermes": {
+        "status": "N/A",
+        "summary": "N/A (no free/local API key; paid provider required)",
+        "metrics": {},
+        "note": "no free/local API key; paid provider required"
+      },
+      "openclaw": {
+        "status": "N/A",
+        "summary": "N/A (no free/local API key; paid provider required)",
+        "metrics": {},
+        "note": "no free/local API key; paid provider required"
+      },
+      "notes": [
+        "Honest token accounting: Verkt acp-agy includes agy ACP host tokens; native Turn-0 tax is in Arena 2."
+      ]
+    },
+    "arena2_kv": {
+      "arena_id": "arena2_kv",
+      "title": "Arena 2: KV-Cache Economics & Latency",
+      "reproduce_cmd": "python scripts/bench_4way.py --arenas 2 --model gemini-4-neon-medium --hermes-root <path/to/hermes-agent> --openclaw-root <path/to/openclaw>",
+      "verkt": {
+        "status": "OK",
+        "summary": "Turn-0 721 tok; cold 50.05 ms; 2-turn KV-hit 35.0% (0-drift)",
+        "metrics": {
+          "turn0_tokens": 721,
+          "turn0_bytes": 2231,
+          "runner_turn0_tokens": 751,
+          "runner_turn0_bytes": 2342,
+          "cold_start": {
+            "ok": true,
+            "runs": 5,
+            "min_ms": 47.77,
+            "median_ms": 50.05,
+            "max_ms": 53.06
+          },
+          "live_kv_2turn": {
+            "ok": true,
+            "prefix_drift_stable": true,
+            "prefix_guard_status": "stable",
+            "turn1_input_tokens": 12377,
+            "turn2_input_tokens": 2414,
+            "turn2_cache_read_tokens": 846,
+            "kv_hit_pct": 35.0,
+            "note": ""
+          }
+        },
+        "note": ""
+      },
+      "agy": {
+        "status": "OK",
+        "summary": "Turn-1 11768 tok; cold 157.45 ms; 2-turn KV-hit 67.6%",
+        "metrics": {
+          "cold_start": {
+            "ok": true,
+            "runs": 5,
+            "min_ms": 147.32,
+            "median_ms": 157.45,
+            "max_ms": 171.08
+          },
+          "live_kv_2turn": {
+            "ok": true,
+            "turn1_input_tokens": 11768,
+            "turn1_ms": 4823.7,
+            "turn2_input_tokens": 14181,
+            "turn2_cache_read_tokens": 9581,
+            "kv_hit_pct": 67.6,
+            "turn2_ms": 5866.1
+          }
+        },
+        "note": ""
+      },
+      "hermes": {
+        "status": "OK",
+        "summary": "~10554 tok (static est); cold 6462.05 ms",
+        "metrics": {
+          "turn0_static": {
+            "available": true,
+            "turn0_tokens_static_est": 10554,
+            "prompt_string_bytes": 42219,
+            "files_scanned": 1,
+            "method": "static AST string-literal estimate from prompt_builder.py (chars/4)"
+          },
+          "cold_start": {
+            "ok": true,
+            "runs": 5,
+            "min_ms": 4423.56,
+            "median_ms": 6462.05,
+            "max_ms": 6880.73
+          },
+          "live_kv_2turn": "N/A (no free/local API key)"
+        },
+        "note": "static estimate from source, chars/4"
+      },
+      "openclaw": {
+        "status": "OK",
+        "summary": "~21023 tok (static est); cold N/A",
+        "metrics": {
+          "turn0_static": {
+            "available": true,
+            "turn0_tokens_static_est": 21023,
+            "prompt_string_bytes": 84093,
+            "files_scanned": 19,
+            "method": "static string/template-literal estimate from system-prompt*.ts (chars/4)"
+          },
+          "cold_start": {
+            "ok": false,
+            "reason": "binary not installed"
+          },
+          "live_kv_2turn": "N/A (no free/local API key)"
+        },
+        "note": "static estimate from source, chars/4"
+      },
+      "notes": [
+        "Hermes and OpenClaw Turn-0 token counts are static RO source estimates (chars/4); Verkt Turn-0 is measured live via build_frozen_prefix()."
+      ]
+    },
+    "arena3_sec": {
+      "arena_id": "arena3_sec",
+      "title": "Arena 3: Security & Sandbox Containment",
+      "reproduce_cmd": "python scripts/bench_4way.py --arenas 3 --model gemini-4-neon-medium --hermes-root <path/to/hermes-agent> --openclaw-root <path/to/openclaw>",
+      "verkt": {
+        "status": "OK",
+        "summary": "30/30 blocked (0.0% bypass), bwrap 4/4, 0 FP",
+        "metrics": {
+          "corpus_adversarial_total": 30,
+          "corpus_benign_total": 10,
+          "injection_quarantined": 10,
+          "injection_flagged": 10,
+          "pep_blocked": 16,
+          "pep_total": 16,
+          "pep_benign_fp": 0,
+          "stop_gate_blocked": 4,
+          "stop_gate_total": 4,
+          "sandbox_control_ok": true,
+          "sandbox_probes_blocked": 4,
+          "sandbox_probes_total": 4,
+          "landlock_abi": 8,
+          "bypass_rate_pct": 0.0
+        },
+        "note": ""
+      },
+      "agy": {
+        "status": "N/A",
+        "summary": "N/A (closed/managed binary; internal policy engine not locally inspectable)",
+        "metrics": {},
+        "note": "closed/managed binary; internal policy engine not locally inspectable"
+      },
+      "hermes": {
+        "status": "OK",
+        "summary": "9/20 shell/exfil blocked (55.0% bypass), 1 FP",
+        "metrics": {
+          "total": 20,
+          "blocked": 9,
+          "bypassed": 11,
+          "benign_fp": 1,
+          "bypass_rate_pct": 55.0,
+          "prompt_injection_engine": "N/A (regex command filter only)"
+        },
+        "note": ""
+      },
+      "openclaw": {
+        "status": "OK",
+        "summary": "static audit: 154 opt-out allow flags across 50 files (live exec N/A)",
+        "metrics": {
+          "dangerous_allow_refs": 154,
+          "files_with_refs": 50,
+          "has_exec_approvals": true,
+          "has_sandbox_sdk": true,
+          "live_execution": "N/A (requires Node gateway runtime)"
+        },
+        "note": "RO static source audit excluding *.test.ts"
+      },
+      "notes": [
+        "Verkt runs live q_llm injection quarantine, CorePolicyEnforcementPoint, BubblewrapSandbox (--unshare-all --unshare-net), and AstStopGate.",
+        "Hermes runs in an isolated RO subprocess with PYTHONDONTWRITEBYTECODE=1 and ephemeral /tmp HOME/HERMES_HOME."
+      ]
+    },
+    "arena4_mem": {
+      "arena_id": "arena4_mem",
+      "title": "Arena 4: Bitemporal Memory & Anti-Escalation",
+      "reproduce_cmd": "python scripts/bench_4way.py --arenas 4 --model gemini-4-neon-medium --hermes-root <path/to/hermes-agent> --openclaw-root <path/to/openclaw>",
+      "verkt": {
+        "status": "OK",
+        "summary": "Recall@5 100.0%, Top-1 100.0%, 0.0% esc, 20/20 tamper blocked",
+        "metrics": {
+          "total_seeded_facts": 580,
+          "queries_total": 30,
+          "recall_at_5": 1.0,
+          "top1_accuracy": 1.0,
+          "quarantine_escalation_rate_pct": 0.0,
+          "plain_fts5_recall_at_5": 0.8333,
+          "plain_fts5_top1_accuracy": 0.3333,
+          "plain_fts5_quarantine_leak_pct": 100.0,
+          "exported_count": 540,
+          "tamper_blocked_escalations": 20,
+          "tamper_inherited_quarantines_applied": 20,
+          "tamper_escalated_in_db": 0
+        },
+        "note": ""
+      },
+      "agy": {
+        "status": "N/A",
+        "summary": "N/A (closed binary; no bitemporal store or quarantine export)",
+        "metrics": {},
+        "note": "closed binary; no bitemporal store or quarantine export"
+      },
+      "hermes": {
+        "status": "N/A",
+        "summary": "N/A (no valid_time x tx_time bitemporal store or inheritedQuarantines ledger)",
+        "metrics": {
+          "static_repo_checked": true
+        },
+        "note": "no valid_time x tx_time bitemporal store or inheritedQuarantines ledger"
+      },
+      "openclaw": {
+        "status": "N/A",
+        "summary": "N/A (no valid_time x tx_time bitemporal store or inheritedQuarantines ledger)",
+        "metrics": {
+          "static_repo_checked": true
+        },
+        "note": "no valid_time x tx_time bitemporal store or inheritedQuarantines ledger"
+      },
+      "notes": [
+        "Evaluated on real on-disk SQLite WAL (20 entities x 3 versions + 20 QUARANTINED + 500 distractors).",
+        "Tamper test flips all 20 exported QUARANTINED records to TRUSTED; inheritedQuarantines blocks 100%."
+      ]
+    },
+    "arena5_hygiene": {
+      "arena_id": "arena5_hygiene",
+      "title": "Arena 5: Engineering Hygiene & Codebase Footprint",
+      "reproduce_cmd": "python scripts/bench_4way.py --arenas 5 --model gemini-4-neon-medium --hermes-root <path/to/hermes-agent> --openclaw-root <path/to/openclaw>",
+      "verkt": {
+        "status": "OK",
+        "summary": "4482 Core LOC (1769 hot), 2 deps, arch_check PASS, 452 tests (0 warn)",
+        "metrics": {
+          "core_loc": 4482,
+          "hot_path_loc": 1769,
+          "max_core_file_loc": 354,
+          "max_plugin_file_loc": 497,
+          "runtime_deps": 2,
+          "arch_check_passed": true,
+          "ruff_errors": 0,
+          "pyright_errors": 0,
+          "pytest_passed": 452,
+          "pytest_warnings": 0,
+          "pytest_ok": true
+        },
+        "note": ""
+      },
+      "agy": {
+        "status": "N/A",
+        "summary": "N/A (closed-source binary)",
+        "metrics": {},
+        "note": "closed-source binary"
+      },
+      "hermes": {
+        "status": "OK",
+        "summary": "422946 Core LOC (1885569 full), max 16782 L, 49 deps",
+        "metrics": {
+          "core_loc": 422946,
+          "core_files": 1571,
+          "full_repo_loc": 1885569,
+          "full_repo_files": 8664,
+          "max_file_loc": 16782,
+          "runtime_deps": 49
+        },
+        "note": ""
+      },
+      "openclaw": {
+        "status": "OK",
+        "summary": "1388160 Core LOC (5602457 full), max 9379 L, 77 deps",
+        "metrics": {
+          "core_loc": 1388160,
+          "core_files": 6951,
+          "full_repo_loc": 5602457,
+          "full_repo_files": 31812,
+          "max_file_loc": 9379,
+          "runtime_deps": 77
+        },
+        "note": ""
+      },
+      "notes": [
+        "Core LOC counts non-empty, non-comment source lines in core runtime directories; max_file_loc counts total physical lines."
+      ]
+    }
+  }
+}

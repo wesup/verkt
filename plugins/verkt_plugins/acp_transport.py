@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
 
+from verkt import __version__
 from verkt.domain.models import VerktError
 from verkt.security.sanitizer import clean_cut_redact
 from verkt_plugins.backend_cli import MAX_OUTPUT_BYTES
@@ -455,7 +456,7 @@ async def _ensure_started_locked(
     await _rpc_call_locked(
         worker,
         "initialize",
-        {"protocolVersion": 1, "clientCapabilities": {}, "clientInfo": {"name": "verkt", "version": "0.1.0"}},
+        {"protocolVersion": 1, "clientCapabilities": {}, "clientInfo": {"name": "verkt", "version": __version__}},
         deadline=deadline,
     )
     return False

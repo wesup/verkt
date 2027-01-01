@@ -13,6 +13,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, BinaryIO, Literal, NoReturn, cast
 
+from verkt import __version__
 from verkt.aci.stop_gate import AstStopGate
 from verkt.domain.models import MemoryFact, MemoryQuery, TrustLevel, VerktError
 from verkt.domain.security import norm_path
@@ -320,7 +321,7 @@ class McpServer:
                 res: dict[str, Any] = {
                     "protocolVersion": PROTOCOL_VERSION,
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "verkt-mcp", "version": "0.1.0"},
+                    "serverInfo": {"name": "verkt-mcp", "version": __version__},
                 }
             elif method == "ping":
                 res = {}
