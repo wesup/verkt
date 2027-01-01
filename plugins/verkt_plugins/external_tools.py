@@ -351,6 +351,8 @@ def _validate_call_args(spec: ExternalToolSpec, raw_args: dict[str, Any]) -> dic
         elif arg_spec.arg_type == "int":
             if type(val) is not int:
                 raise ValueError(f"Argument {arg_spec.name!r} must be int (not bool)")
+            if val < -(2**63) or val > 2**63 - 1:
+                raise ValueError(f"Argument {arg_spec.name!r} exceeds signed 64-bit int range")
         elif arg_spec.arg_type == "float":
             if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
                 raise ValueError(f"Argument {arg_spec.name!r} must be finite float (not bool)")

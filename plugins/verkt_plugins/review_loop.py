@@ -204,12 +204,20 @@ def _extract_json_object(raw_text: str) -> dict[str, Any]:
         candidates.append(text[nl + 1 : fence_end].strip())
         pos = fence_end + 3
 
-    decoder = json.JSONDecoder(parse_constant=_reject_nonfinite)
+    def _reject_dup_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError(f"Duplicate JSON key: {k!r}")
+            out[k] = v
+        return out
+
+    decoder = json.JSONDecoder(parse_constant=_reject_nonfinite, object_pairs_hook=_reject_dup_keys)
     for cand in candidates:
         if not cand:
             continue
         try:
-            obj = json.loads(cand, parse_constant=_reject_nonfinite)
+            obj = json.loads(cand, parse_constant=_reject_nonfinite, object_pairs_hook=_reject_dup_keys)
             if isinstance(obj, dict):
                 return cast(dict[str, Any], obj)
         except (ValueError, RecursionError):

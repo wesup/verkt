@@ -173,7 +173,7 @@ async def test_cli_adapter_validation_shell_false_env_timeout_and_redaction(
 ) -> None:
     clean_sd = _make_clean_skill_dir(tmp_path)
     monkeypatch.setenv("VERKT_TG_BOT_TOKEN", "999999:SUPER_SECRET_BOT_TOKEN")
-    monkeypatch.setenv("VERKT_API_KEY", "sk-secret-api-key-12345678901234567890")
+    monkeypatch.setenv("VERKT_API_KEY", "sk-" + "secret-api-key-" + "1234567890" * 2)
     monkeypatch.setenv("CUSTOM_SAFE_VAR", "safe_value_42")
 
     # Blocked env_passthrough rejected at spec creation
@@ -195,7 +195,7 @@ async def test_cli_adapter_validation_shell_false_env_timeout_and_redaction(
         "    'has_tg': 'VERKT_TG_BOT_TOKEN' in os.environ,\n"
         "    'has_api': 'VERKT_API_KEY' in os.environ,\n"
         "    'safe': os.environ.get('CUSTOM_SAFE_VAR'),\n"
-        "    'leak': 'ghp_1234567890abcdefghijklmnopqrstuvwxyz',\n"
+        "    'leak': 'ghp_' + '1234567890abcdefghijklmnopqrstuvwxyz',\n"
         "}\n"
         "print(json.dumps(out))\n",
     )
@@ -225,11 +225,12 @@ async def test_cli_adapter_validation_shell_false_env_timeout_and_redaction(
     assert (await invoker("ext", "ext.inspect", {"query": "a", "count": True}))[0] == 1
     assert (await invoker("ext", "ext.inspect", {"query": "a\x00b"}))[0] == 1
     assert (await invoker("ext", "ext.inspect", {"query": "a", "target": "--evil"}))[0] == 1
+    assert (await invoker("ext", "ext.inspect", {"query": "a", "count": 10**400}))[0] == 1
 
     # Valid call: shell=False passes metacharacters literally, sanitized env hides secrets, output redacts secrets
     rc, out = await invoker("ext", "ext.inspect", {"query": "foo; echo pwned", "count": 3, "target": "item1"})
     assert rc == 0
-    assert "ghp_1234567890" not in out
+    assert ("ghp_" + "1234567890") not in out
     parsed = json.loads(out)
     assert parsed["argv"] == ["--query", "foo; echo pwned", "--count", "3", "--", "item1"]
     assert parsed["has_tg"] is False

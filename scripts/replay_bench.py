@@ -150,7 +150,8 @@ def build_demo_manifest(base_dir: Path) -> dict[str, Any]:
         "        self.assertEqual(slugify('  foo___bar  '), 'foo-bar')\n"
         "        self.assertEqual(slugify('---'), '')\n"
         "        with self.assertRaises(TypeError):\n"
-        "            slugify(None)  # type: ignore[arg-type]\n",
+        "            bad_input: object = None\n"
+        "            slugify(bad_input)\n",
         encoding="utf-8",
     )
 
