@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import hashlib
+import inspect
 import json
 import os
 import sys
@@ -66,10 +67,14 @@ from verkt.storage.stores import (
     SqliteSecurityAuditStore,
     SqliteToolIntentStore,
 )
+from verkt_plugins.backend_acp import VALID_EFFORTS, AcpPersistentBackend, EffortLevel, validate_effort
 from verkt_plugins.backend_cli import CliKind, CliSubscriptionBackend
 from verkt_plugins.host_ops import build_host_ops_plugin
 
-BackendName = Literal["openai", "anthropic", "cli-gemini", "cli-claude", "cli-codex", "cli-custom"]
+VALID_BACKENDS: frozenset[str] = frozenset({
+    "openai", "anthropic", "cli-gemini", "cli-claude", "cli-codex", "cli-custom", "acp-agy",
+})
+BackendName = Literal["openai", "anthropic", "cli-gemini", "cli-claude", "cli-codex", "cli-custom", "acp-agy"]
 _ALLOWED_TOOLS: frozenset[str] = frozenset({"file", "shell", "search", "code_exec", "tool_search"})
 _DEFAULT_SYSTEM_PROMPT = (
     "You are Verkt, a sovereign coding and host operations agent. Reply in the user's language. "
@@ -222,9 +227,27 @@ def _build_backend(
     cli_bin: str | None,
     timeout_sec: float,
     max_context_tokens: int,
+    effort: EffortLevel = "low",
+    acp_oauth_file: str | Path | None = None,
 ) -> ModelBackend:
-    if not isinstance(cast(object, backend), str):
+    if not isinstance(cast(object, backend), str) or backend not in VALID_BACKENDS:
         raise VerktError(f"Unsupported backend: {backend!r}")
+    if backend == "acp-agy":
+        resolved_bin = (cli_bin or os.environ.get("VERKT_ACP_BIN", "")).strip()
+        if not resolved_bin:
+            raise VerktError("cli_bin or VERKT_ACP_BIN is required for backend 'acp-agy'")
+        resolved_oauth: str | Path | None = acp_oauth_file
+        if resolved_oauth is None:
+            env_oauth = os.environ.get("VERKT_ACP_OAUTH_FILE", "").strip()
+            resolved_oauth = env_oauth or None
+        return AcpPersistentBackend(
+            resolved_bin,
+            model=model,
+            effort=validate_effort(effort),
+            oauth_token_file=resolved_oauth,
+            timeout_sec=timeout_sec,
+            max_context_tokens=max_context_tokens,
+        )
     if backend.startswith("cli-"):
         kind = cast(CliKind, backend[4:])
         return CliSubscriptionBackend(
@@ -296,6 +319,25 @@ def _effective_system_prompt(
     )
 
 
+async def _close_backend(backend: object) -> None:
+    close_fn = getattr(backend, "close", None)
+    if callable(close_fn):
+        res = close_fn()
+        if inspect.isawaitable(res):
+            await res
+
+
+def _build_grant(
+    run_id: str, ws: Path, *, readonly: bool, enable_host_ops: bool, allow_network: bool,
+) -> ExecutionGrant:
+    allowed = _ALLOWED_TOOLS | frozenset({"call_plugin_tool"}) if enable_host_ops else _ALLOWED_TOOLS
+    return ExecutionGrant(
+        grant_id=f"run-{run_id[:8]}", workspace_root=str(ws),
+        ro_paths=(str(ws),), rw_paths=() if readonly else (str(ws),),
+        allowed_tools=allowed, allow_network=allow_network, require_verified_sandbox=True,
+    )
+
+
 async def run_agent_task(
     *,
     workspace: str | Path,
@@ -304,6 +346,9 @@ async def run_agent_task(
     backend: BackendName = "openai",
     model: str | None = None,
     cli_bin: str | None = None,
+    effort: EffortLevel | None = None,
+    acp_oauth_file: str | Path | None = None,
+    model_backend: ModelBackend | None = None,
     readonly: bool = False,
     stop_gate: bool | None = None,
     timeout_sec: float = 120.0,
@@ -318,6 +363,9 @@ async def run_agent_task(
 ) -> dict[str, Any]:
     """Assemble full KernelEngine + OS sandbox + SQLite WAL and run a single task."""
     require_pos_finite_float("timeout_sec", timeout_sec)
+    resolved_effort = validate_effort(
+        effort if effort is not None else (os.environ.get("VERKT_EFFORT", "").strip() or "low"),
+    )
     ws = norm_path(str(workspace))
     if not ws.is_dir():
         raise VerktError(f"Workspace directory does not exist: {ws}")
@@ -329,34 +377,40 @@ async def run_agent_task(
 
     owner_secret = OwnerKeyStore(st_dir / "owner.key", forbidden_workspace=ws).load_or_create()
     sandbox = select_sandbox(require_verified=True)
-    model_backend = _build_backend(
-        backend, model=model, cli_bin=cli_bin, timeout_sec=timeout_sec, max_context_tokens=max_context_tokens,
-    )
-    use_stop_gate = (ws / ".git").exists() if stop_gate is None else stop_gate
-    gate = AstStopGate() if use_stop_gate else None
-
-    plugin_catalog: list[dict[str, Any]] = []
-    plugin_invoker: PluginInvoker | None = None
-    if enable_host_ops:
-        effective_deny = (*host_deny_paths, str(st_dir))
-        plugin_catalog, plugin_invoker = build_host_ops_plugin(
-            readonly=readonly,
-            allow_network=allow_network,
-            deny_paths=effective_deny,
-            protected_units=protected_units,
+    owns_backend = model_backend is None
+    active_backend: ModelBackend = (
+        _build_backend(
+            backend, model=model, cli_bin=cli_bin, timeout_sec=timeout_sec,
+            max_context_tokens=max_context_tokens, effort=resolved_effort, acp_oauth_file=acp_oauth_file,
         )
-
-    mandate_provider = _build_mandate_provider(owner_secret, mandate_approver)
-
-    eff_prompt = _effective_system_prompt(system_prompt, enable_host_ops, plugin_catalog)
-
-    db = SqliteEngine(st_dir / "verkt.db")
+        if model_backend is None
+        else model_backend
+    )
+    db: SqliteEngine | None = None
     try:
+        use_stop_gate = (ws / ".git").exists() if stop_gate is None else stop_gate
+        gate = AstStopGate() if use_stop_gate else None
+
+        plugin_catalog: list[dict[str, Any]] = []
+        plugin_invoker: PluginInvoker | None = None
+        if enable_host_ops:
+            effective_deny = (*host_deny_paths, str(st_dir))
+            plugin_catalog, plugin_invoker = build_host_ops_plugin(
+                readonly=readonly,
+                allow_network=allow_network,
+                deny_paths=effective_deny,
+                protected_units=protected_units,
+            )
+
+        mandate_provider = _build_mandate_provider(owner_secret, mandate_approver)
+        eff_prompt = _effective_system_prompt(system_prompt, enable_host_ops, plugin_catalog)
+
+        db = SqliteEngine(st_dir / "verkt.db")
         await db.migrate()
         sessions = SqliteRunStore(db)
         primitives = AciPrimitives(sandbox, plugin_catalog=plugin_catalog, plugin_invoker=plugin_invoker)
         deps = KernelDeps(
-            model=model_backend,
+            model=active_backend,
             pep=CorePolicyEnforcementPoint(owner_secret),
             sandbox=sandbox,
             leases=SqliteLaneLeaseStore(db),
@@ -376,23 +430,12 @@ async def run_agent_task(
             workspace_hasher=_workspace_hash,
         )
         run_id = str(uuid.uuid4())
-        allowed_tools = _ALLOWED_TOOLS | frozenset({"call_plugin_tool"}) if enable_host_ops else _ALLOWED_TOOLS
-        grant = ExecutionGrant(
-            grant_id=f"run-{run_id[:8]}",
-            workspace_root=str(ws),
-            ro_paths=(str(ws),),
-            rw_paths=() if readonly else (str(ws),),
-            allowed_tools=allowed_tools,
-            allow_network=allow_network,
-            require_verified_sandbox=True,
+        grant = _build_grant(
+            run_id, ws, readonly=readonly, enable_host_ops=enable_host_ops, allow_network=allow_network,
         )
         req = RunRequest(
-            session_id=f"cli-{run_id[:8]}",
-            lane_key=f"cli:{ws}",
-            prompt=prompt,
-            grant=grant,
-            run_id=run_id,
-            worktree_path=str(ws) if gate is not None else None,
+            session_id=f"cli-{run_id[:8]}", lane_key=f"cli:{ws}", prompt=prompt,
+            grant=grant, run_id=run_id, worktree_path=str(ws) if gate is not None else None,
         )
         result = await KernelEngine(deps).run(req, cancel_event=cancel_event)
         budget = await sessions.get_run_budget(result.run_id)
@@ -408,7 +451,12 @@ async def run_agent_task(
             "error_detail": result.error_detail,
         }
     finally:
-        await db.close()
+        try:
+            if db is not None:
+                await db.close()
+        finally:
+            if owns_backend:
+                await _close_backend(active_backend)
 
 
 def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
@@ -417,12 +465,14 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     p.add_argument(
         "--state-dir", default=None, help="State dir outside workspace (default ~/.local/state/verkt).",
     )
-    p.add_argument(
-        "--backend", default="openai",
-        choices=("openai", "anthropic", "cli-gemini", "cli-claude", "cli-codex", "cli-custom"),
-    )
+    p.add_argument("--backend", default="openai", choices=tuple(sorted(VALID_BACKENDS)))
     p.add_argument("--model", default=None, help="Model ID override.")
-    p.add_argument("--cli-bin", default=None, help="Explicit CLI executable path for cli-* backends.")
+    p.add_argument("--cli-bin", default=None, help="Explicit CLI/ACP executable path for cli-*/acp-agy backends.")
+    p.add_argument(
+        "--effort", default=None, choices=tuple(sorted(VALID_EFFORTS)),
+        help="Effort level for ACP backend (default: VERKT_EFFORT or low).",
+    )
+    p.add_argument("--acp-oauth-file", default=None, help="Optional OAuth token file for acp-agy.")
     p.add_argument("--readonly", action="store_true", help="Restrict workspace grant to read-only.")
     p.add_argument("--allow-network", action="store_true", help="Allow network access (default False).")
     p.add_argument("--enable-host-ops", action="store_true", help="Enable Sovereign Host Ops plugin (default False).")
@@ -443,6 +493,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 backend=cast(BackendName, args.backend),
                 model=args.model,
                 cli_bin=args.cli_bin,
+                effort=cast(EffortLevel | None, args.effort),
+                acp_oauth_file=args.acp_oauth_file,
                 readonly=bool(args.readonly),
                 stop_gate=args.stop_gate,
                 timeout_sec=float(args.timeout),

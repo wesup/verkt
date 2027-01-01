@@ -35,11 +35,12 @@ _ENV_ALLOWLIST: tuple[str, ...] = (
 MAX_OUTPUT_BYTES = 2 * 1024 * 1024
 _MODEL_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}")
 
-_JSON_CONTRACT_PROMPT = (
+JSON_CONTRACT_PROMPT = (
     "Return ONLY a single JSON object (no markdown prose outside JSON) with shape:\n"
     '{"content": "<assistant text>", "tool_calls": [{"id": "call_1", "name": "<tool_name>", "arguments": {...}}]}\n'
     "Use an empty list [] for tool_calls when giving your final answer."
 )
+_JSON_CONTRACT_PROMPT = JSON_CONTRACT_PROMPT
 
 
 def _resolve_cli_bin(cli_kind: CliKind, cli_bin: str | None) -> str:
@@ -120,7 +121,7 @@ def _normalize_tool_calls(raw_calls: object) -> list[dict[str, Any]]:
     return out
 
 
-def _parse_cli_response(stdout_text: str) -> dict[str, Any]:
+def parse_cli_response(stdout_text: str) -> dict[str, Any]:
     obj = repair_tool_args(stdout_text)
     if "content" not in obj and "tool_calls" not in obj:
         raise VerktError("CLI JSON response must contain 'content' and/or 'tool_calls'")
@@ -133,6 +134,9 @@ def _parse_cli_response(stdout_text: str) -> dict[str, Any]:
         raise VerktError(f"CLI JSON 'content' must be string or null, got {type(raw_content).__name__}")
     tool_calls = _normalize_tool_calls(obj.get("tool_calls"))
     return {"role": "assistant", "content": content, "tool_calls": tool_calls}
+
+
+_parse_cli_response = parse_cli_response
 
 
 class CliSubscriptionBackend:

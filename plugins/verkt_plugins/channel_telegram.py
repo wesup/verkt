@@ -28,12 +28,12 @@ from verkt.security.pep import is_secret_path
 from verkt.security.sanitizer import clean_cut_redact
 from verkt.storage.engine import SqliteEngine
 from verkt.storage.stores import SqliteSecurityAuditStore
+from verkt_plugins.backend_acp import VALID_EFFORTS, AcpPersistentBackend, EffortLevel, validate_effort
 from verkt_plugins.host_ops import is_denied_host_path
-from verkt_plugins.runner import BackendName, run_agent_task
+from verkt_plugins.runner import VALID_BACKENDS, BackendName, run_agent_task
 from verkt_plugins.tg_approvals import ApprovalTaskManager
 
 _NAMESPACE = "telegram"
-_VALID_BACKENDS = frozenset({"openai", "anthropic", "cli-gemini", "cli-claude", "cli-codex", "cli-custom"})
 _CONTROL_CMDS = frozenset({"/approve", "/deny", "/cancel", "/start", "/help", "/status"})
 _FORBIDDEN_CD = frozenset(Path(p) for p in ("/", "/etc", "/proc", "/sys", "/dev", "/boot", "/usr", "/var"))
 _MAX_CHUNK_LEN, _MAX_HISTORY, _PROMPT_HISTORY, _TURN_CLIP, _MAX_SESSIONS = 3900, 20, 4, 800, 256
@@ -101,6 +101,8 @@ class TelegramConfig:
     backend: BackendName = "cli-gemini"
     model: str | None = None
     cli_bin: str | None = None
+    effort: EffortLevel = "low"
+    acp_oauth_file: str | None = None
     readonly: bool = False
     stop_gate: bool = True
     timeout_sec: float = 90.0
@@ -126,8 +128,12 @@ class TelegramConfig:
         ws, st = norm_path(str(self.workspace)), norm_path(str(self.state_dir))
         if not ws.is_dir() or st.is_relative_to(ws):
             raise ValueError(f"Invalid workspace/state_dir: ws={ws}, state_dir={st} (must exist & stay outside ws)")
-        if not isinstance(cast(object, self.backend), str) or self.backend not in _VALID_BACKENDS:
+        if not isinstance(cast(object, self.backend), str) or self.backend not in VALID_BACKENDS:
             raise ValueError(f"Unsupported backend: {self.backend!r}")
+        validate_effort(self.effort)
+        ao = cast(object, self.acp_oauth_file)
+        if ao is not None and (not isinstance(ao, str) or not ao.strip() or "\x00" in ao):
+            raise ValueError("acp_oauth_file must be a non-empty string without NUL")
         for bn, bv in (("readonly", self.readonly), ("stop_gate", self.stop_gate),
                        ("enable_host_ops", self.enable_host_ops), ("allow_network", self.allow_network)):
             if type(bv) is not bool:
@@ -158,6 +164,7 @@ class TelegramChannelBot:
         self._audit, self._gate = SqliteSecurityAuditStore(self._db), AstStopGate()
         self._approvals = ApprovalTaskManager()
         self._client: httpx.AsyncClient | None = None
+        self._shared_backend: AcpPersistentBackend | None = None
         self._locks: OrderedDict[int, asyncio.Lock] = OrderedDict()
         self._history: OrderedDict[SessionKey, list[tuple[str, str]]] = OrderedDict()
         self._ro_override: OrderedDict[SessionKey, bool] = OrderedDict()
@@ -176,14 +183,28 @@ class TelegramChannelBot:
         if self._closed:
             return
         self._closed, self._started, client, self._client = True, False, self._client, None
-        try:
+        shared, self._shared_backend = self._shared_backend, None
+        async with contextlib.AsyncExitStack() as stack:
+            stack.push_async_callback(self._db.close)
+            if client is not None:
+                stack.push_async_callback(client.aclose)
+            if shared is not None:
+                stack.push_async_callback(shared.close)
             await self._approvals.close()
-        finally:
-            try:
-                if client is not None:
-                    await client.aclose()
-            finally:
-                await self._db.close()
+
+    def _get_shared_backend(self) -> AcpPersistentBackend | None:
+        if self._cfg.backend != "acp-agy":
+            return None
+        if self._shared_backend is None:
+            acp_bin = (self._cfg.cli_bin or os.environ.get("VERKT_ACP_BIN", "")).strip()
+            if not acp_bin:
+                raise dm.VerktError("cli_bin or VERKT_ACP_BIN is required for backend 'acp-agy'")
+            oauth = self._cfg.acp_oauth_file or (os.environ.get("VERKT_ACP_OAUTH_FILE", "").strip() or None)
+            self._shared_backend = AcpPersistentBackend(
+                acp_bin, model=self._cfg.model, effort=self._cfg.effort,
+                oauth_token_file=oauth, timeout_sec=self._cfg.timeout_sec,
+            )
+        return self._shared_backend
 
     async def __aenter__(self) -> TelegramChannelBot:
         await self.start()
@@ -388,6 +409,8 @@ class TelegramChannelBot:
             res = await run_agent_task(
                 prompt="\n\n".join(sections), workspace=ws, state_dir=self._cfg.state_dir,
                 backend=self._cfg.backend, model=self._cfg.model, cli_bin=self._cfg.cli_bin,
+                effort=self._cfg.effort, acp_oauth_file=self._cfg.acp_oauth_file,
+                model_backend=self._get_shared_backend(),
                 readonly=ro, stop_gate=use_gate, timeout_sec=self._cfg.timeout_sec,
                 allow_network=net, enable_host_ops=self._cfg.enable_host_ops,
                 host_deny_paths=self._cfg.deny_paths, protected_units=self._cfg.protected_units,
@@ -497,9 +520,10 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     p = argparse.ArgumentParser(prog="verkt-telegram", description="Run Verkt out-of-process Telegram channel.")
     for flag in ("--workspace", "--state-dir"):
         p.add_argument(flag, required=True)
-    p.add_argument("--backend", default="cli-gemini", choices=tuple(sorted(_VALID_BACKENDS)))
-    for flag in ("--model", "--cli-bin"):
+    p.add_argument("--backend", default="cli-gemini", choices=tuple(sorted(VALID_BACKENDS)))
+    for flag in ("--model", "--cli-bin", "--acp-oauth-file"):
         p.add_argument(flag, default=None)
+    p.add_argument("--effort", default=None, choices=tuple(sorted(VALID_EFFORTS)))
     for flag in ("--readonly", "--no-stop-gate", "--enable-host-ops", "--allow-network"):
         p.add_argument(flag, action="store_true")
     p.add_argument("--deny-path", action="append", default=[])
@@ -524,6 +548,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             workspace=_require_cli_path("--workspace", args.workspace),
             state_dir=_require_cli_path("--state-dir", args.state_dir),
             backend=cast(BackendName, args.backend), model=args.model, cli_bin=args.cli_bin,
+            effort=validate_effort(args.effort or os.environ.get("VERKT_EFFORT", "").strip() or "low"),
+            acp_oauth_file=args.acp_oauth_file or (os.environ.get("VERKT_ACP_OAUTH_FILE", "").strip() or None),
             readonly=bool(args.readonly), stop_gate=not bool(args.no_stop_gate), timeout_sec=float(args.timeout),
             enable_host_ops=bool(args.enable_host_ops), allow_network=bool(args.allow_network),
             deny_paths=tuple(args.deny_path), protected_units=tuple(args.protected_unit),
