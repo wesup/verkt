@@ -22,6 +22,7 @@ from verkt.sandbox.bwrap import BubblewrapSandbox
 from verkt.storage.engine import SqliteEngine
 from verkt.storage.stores import SqliteSecurityAuditStore
 from verkt_plugins import CliSubscriptionBackend, McpServer, run_agent_task
+from verkt_plugins.backend_cli import parse_cli_response
 from verkt_plugins.mcp_server import MAX_LINE_BYTES
 from verkt_plugins.runner import _build_backend
 
@@ -489,3 +490,42 @@ def test_runner_build_backend_fail_closed_and_empty_base_url(monkeypatch: pytest
     oai_ws = _build_backend("openai", model=None, cli_bin=None, timeout_sec=10.0, max_context_tokens=8192)
     assert isinstance(oai_ws, OpenAICompatBackend)
     assert oai_ws._base_url == "https://api.openai.com/v1"
+
+
+def test_parse_cli_response_bare_tool_call_and_prose_contract_scan() -> None:
+    # 1. Bare single tool call normalized cleanly
+    bare = parse_cli_response('{"name": "file", "arguments": {"op": "read", "path": "a.py"}}')
+    assert bare["role"] == "assistant"
+    assert bare["content"] == ""
+    assert len(bare["tool_calls"]) == 1
+    assert bare["tool_calls"][0]["name"] == "file"
+    assert json.loads(bare["tool_calls"][0]["arguments"]) == {"op": "read", "path": "a.py"}
+
+    # Bare single tool call with id and type="function"
+    bare_typed = parse_cli_response(
+        '{"id": "call_9", "type": "function", "name": "search", "arguments": {"query": "foo"}}',
+    )
+    assert bare_typed["tool_calls"][0]["id"] == "call_9"
+    assert bare_typed["tool_calls"][0]["name"] == "search"
+
+    # Ambiguous bare object with unexpected keys -> fail closed
+    with pytest.raises(VerktError):
+        parse_cli_response('{"name": "file", "arguments": {"op": "read"}, "unexpected": true}')
+
+    # 2. Prose containing earlier non-contract dict followed by real contract dict
+    prose = 'Checking status: {"ok": true}\nHere is the answer:\n{"content": "done", "tool_calls": []}'
+    parsed_prose = parse_cli_response(prose)
+    assert parsed_prose == {"role": "assistant", "content": "done", "tool_calls": []}
+
+    # Fenced blocks containing earlier non-contract dict followed by real contract dict
+    fenced = '```json\n{"ok": true}\n```\n\n```json\n{"content": "done", "tool_calls": []}\n```'
+    parsed_fenced = parse_cli_response(fenced)
+    assert parsed_fenced == {"role": "assistant", "content": "done", "tool_calls": []}
+
+    # 3. Duplicate keys and non-finite constants still rejected fail-closed during scan
+    with pytest.raises(VerktError):
+        parse_cli_response('{"ok": true}\n{"content": "a", "content": "b"}')
+    with pytest.raises(VerktError):
+        parse_cli_response('{"ok": true}\n{"content": "done", "x": NaN}')
+    with pytest.raises(VerktError):
+        parse_cli_response('{"ok": true}')

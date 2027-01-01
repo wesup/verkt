@@ -14,7 +14,7 @@ import stat
 import tempfile
 import time
 from collections import OrderedDict, deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Coroutine, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -38,6 +38,11 @@ _ENV_ALLOWLIST: tuple[str, ...] = ("PATH", "LANG", "LC_ALL", "TERM")
 _MODEL_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}")
 _STDERR_MAX_BYTES = 16 * 1024
 _STDERR_TAIL_CHARS = 512
+_FORMAT_REPAIR_NUDGE = (
+    'Protocol error: your previous reply was not a valid JSON object matching '
+    '{"content": "...", "tool_calls": [...]}. '
+    "Reply now with ONLY that JSON object and no surrounding prose."
+)
 _SessionKey = tuple[str, str, str, str]
 _STRICT_SETTINGS: dict[str, Any] = {
     "tools": {"exclude": ["*"], "core": []},
@@ -634,6 +639,46 @@ class AcpPersistentBackend:
             return out_text, cast(object, result), sess, is_delta, prompt_text, cached_tok, tl_hashes, tl_tokens
         raise VerktError("ACP transport retry exhausted")
 
+    async def _run_cancellable_rpc_locked[T](
+        self,
+        worker: _AcpWorker,
+        coro: Coroutine[Any, Any, T],
+        cancel_event: asyncio.Event | None,
+    ) -> T:
+        rpc_task: asyncio.Task[T] = asyncio.create_task(coro)
+        cancel_task = asyncio.create_task(cancel_event.wait()) if cancel_event is not None else None
+        try:
+            if cancel_task is None:
+                return await rpc_task
+            done, _ = await asyncio.wait({rpc_task, cancel_task}, return_when=asyncio.FIRST_COMPLETED)
+            if cancel_task in done and cancel_event is not None and cancel_event.is_set():
+                raise asyncio.CancelledError("ACP backend call cancelled via cancel_event")
+            return await rpc_task
+        except asyncio.CancelledError:
+            rpc_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await rpc_task
+            await self._teardown_worker_locked(worker)
+            raise
+        except TimeoutError as exc:
+            rpc_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await rpc_task
+            await self._teardown_worker_locked(worker)
+            raise VerktError(f"ACP backend timed out after {self._timeout_sec}s") from exc
+        except Exception:
+            if not rpc_task.done():
+                rpc_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await rpc_task
+            await self._teardown_worker_locked(worker)
+            raise
+        finally:
+            if cancel_task is not None and not cancel_task.done():
+                cancel_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await cancel_task
+
     async def complete(
         self,
         *,
@@ -657,55 +702,55 @@ class AcpPersistentBackend:
         except TimeoutError as exc:
             raise VerktError(f"ACP backend timed out after {self._timeout_sec}s") from exc
 
+        retry_result: object | None = None
+        retry_out_text: str | None = None
         try:
             async with worker.lock:
                 if cancel_event is not None and cancel_event.is_set():
                     raise asyncio.CancelledError("ACP backend call cancelled while waiting for worker lock")
-                turn_task = asyncio.create_task(self._execute_rpc_turn_locked(
-                    worker, key=key, frozen_prefix=frozen_prefix, timeline=timeline,
-                    ephemeral_tail=ephemeral_tail, tools=tools, resolved_effort=resolved_effort, deadline=deadline,
-                ))
-                cancel_task = asyncio.create_task(cancel_event.wait()) if cancel_event is not None else None
-                try:
-                    if cancel_task is None:
-                        out_text, result, sess, is_delta, prompt_text, cached_tok, tl_hashes, tl_tokens = (
-                            await turn_task
-                        )
-                    else:
-                        done, _ = await asyncio.wait({turn_task, cancel_task}, return_when=asyncio.FIRST_COMPLETED)
-                        if cancel_task in done and cancel_event is not None and cancel_event.is_set():
-                            raise asyncio.CancelledError("ACP backend call cancelled via cancel_event")
-                        out_text, result, sess, is_delta, prompt_text, cached_tok, tl_hashes, tl_tokens = (
-                            await turn_task
-                        )
-                except asyncio.CancelledError:
-                    turn_task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError, Exception):
-                        await turn_task
-                    await self._teardown_worker_locked(worker)
-                    raise
-                except TimeoutError as exc:
-                    turn_task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError, Exception):
-                        await turn_task
-                    await self._teardown_worker_locked(worker)
-                    raise VerktError(f"ACP backend timed out after {self._timeout_sec}s") from exc
-                except Exception:
-                    if not turn_task.done():
-                        turn_task.cancel()
-                        with contextlib.suppress(asyncio.CancelledError, Exception):
-                            await turn_task
-                    await self._teardown_worker_locked(worker)
-                    raise
-                finally:
-                    if cancel_task is not None and not cancel_task.done():
-                        cancel_task.cancel()
-                        with contextlib.suppress(asyncio.CancelledError, Exception):
-                            await cancel_task
+                out_text, result, sess, is_delta, prompt_text, cached_tok, tl_hashes, tl_tokens = (
+                    await self._run_cancellable_rpc_locked(
+                        worker,
+                        self._execute_rpc_turn_locked(
+                            worker, key=key, frozen_prefix=frozen_prefix, timeline=timeline,
+                            ephemeral_tail=ephemeral_tail, tools=tools, resolved_effort=resolved_effort,
+                            deadline=deadline,
+                        ),
+                        cancel_event,
+                    )
+                )
 
                 # Parse model output OUTSIDE transport teardown so malformed JSON/tool args keep worker alive.
                 try:
                     parsed = parse_cli_response(out_text)
+                except VerktError:
+                    if cancel_event is not None and cancel_event.is_set():
+                        await self._teardown_worker_locked(worker)
+                        raise asyncio.CancelledError("ACP backend call cancelled before format-repair nudge") from None
+                    retry_result, retry_streamed = await self._run_cancellable_rpc_locked(
+                        worker,
+                        self._rpc_call_locked(
+                            worker,
+                            "session/prompt",
+                            {
+                                "sessionId": sess.session_id,
+                                "prompt": [{"type": "text", "text": _FORMAT_REPAIR_NUDGE}],
+                            },
+                            deadline=deadline,
+                            collect_chunks=True,
+                            session_id=sess.session_id,
+                        ),
+                        cancel_event,
+                    )
+                    retry_res_text: object = (
+                        cast(dict[str, Any], retry_result).get("text") if isinstance(retry_result, dict) else None
+                    )
+                    retry_out_text = retry_streamed or (retry_res_text if isinstance(retry_res_text, str) else "")
+                    try:
+                        parsed = parse_cli_response(retry_out_text)
+                    except Exception:
+                        worker.sessions.pop(key, None)
+                        raise
                 except Exception:
                     worker.sessions.pop(key, None)
                     raise
@@ -724,6 +769,18 @@ class AcpPersistentBackend:
             est_cached=cached_tok,
             est_out=estimate_tokens(out_text),
         )
+        if retry_out_text is not None:
+            retry_cached_est = in_tok + out_tok
+            r_in, r_cached, r_write, r_out = _extract_usage(
+                cast(object, retry_result),
+                est_in=retry_cached_est + estimate_tokens(_FORMAT_REPAIR_NUDGE),
+                est_cached=retry_cached_est,
+                est_out=estimate_tokens(retry_out_text),
+            )
+            in_tok += r_in
+            real_cached += r_cached
+            write_tok += r_write
+            out_tok += r_out
         lat_ms = max(0, int((time.monotonic() - t0) * 1000))
         return parsed, LlmUsage(
             input_tokens=in_tok, cached_input_tokens=real_cached,

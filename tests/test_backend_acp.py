@@ -117,6 +117,25 @@ for raw in sys.stdin:
             upd = {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "NOT VALID JSON {{{{"}}
             send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": upd}})
             send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+        elif mode == "bad_json_twice" and prompt_counter <= 2:
+            upd = {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "NOT VALID JSON {{{{"}}
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": upd}})
+            send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+        elif mode == "non_contract_once" and prompt_counter == 1:
+            upd = {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": '{"ok": true}'}}
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": upd}})
+            res = {"stopReason": "end_turn", "usage": {"inputTokens": 100, "outputTokens": 10}}
+            send({"jsonrpc": "2.0", "id": req_id, "result": res})
+        elif mode == "non_contract_once" and prompt_counter == 2:
+            reply = json.dumps({"content": f"repaired-{pid}-{prompt_counter}", "tool_calls": []})
+            upd = {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": reply}}
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": upd}})
+            res = {"stopReason": "end_turn", "usage": {"inputTokens": 140, "outputTokens": 20, "cachedInputTokens": 90}}
+            send({"jsonrpc": "2.0", "id": req_id, "result": res})
+        elif mode == "non_contract_always":
+            upd = {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": '{"ok": true}'}}
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": upd}})
+            send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
         elif mode == "prompt_driven":
             ptext = params.get("prompt", [{}])[0].get("text", "")
             if "SLEEP_FOREVER" in ptext:
@@ -649,7 +668,7 @@ async def test_adv6_parse_failure_keeps_warm_worker_pid_alive(tmp_path: Path) ->
     log_path = tmp_path / "parse_survive.jsonl"
     prefix = [{"role": "system", "content": "sys"}]
     async with AcpPersistentBackend(
-        str(script), acp_args=(str(log_path), "bad_json_once"), timeout_sec=5.0, max_workers=1,
+        str(script), acp_args=(str(log_path), "bad_json_twice"), timeout_sec=5.0, max_workers=1,
     ) as backend:
         with pytest.raises((ToolArgsRepairError, VerktError)):
             await backend.complete(
@@ -668,11 +687,80 @@ async def test_adv6_parse_failure_keeps_warm_worker_pid_alive(tmp_path: Path) ->
             tools=[],
             purpose=LlmCallPurpose.MAIN_LOOP,
         )
-        assert msg2["content"].startswith(f"reply-{pid1}-2")
+        assert msg2["content"].startswith(f"reply-{pid1}-3")
         assert u2.cached_input_tokens == 0
         ev2 = _read_log(log_path)
         assert len([e for e in ev2 if e["method"] == "initialize"]) == 1
         assert {e["pid"] for e in ev2} == {pid1}
+
+
+async def test_acp_format_repair_nudge_succeeds_on_second_reply(tmp_path: Path) -> None:
+    script = _write_mock_acp(tmp_path)
+    log_path = tmp_path / "repair_ok.jsonl"
+    prefix = [{"role": "system", "content": "sys"}]
+    tl1 = [{"role": "user", "content": "turn 1"}]
+    async with AcpPersistentBackend(
+        str(script), acp_args=(str(log_path), "non_contract_once"), timeout_sec=5.0, max_workers=1,
+    ) as backend:
+        msg1, u1 = await backend.complete(
+            frozen_prefix=prefix,
+            timeline=tl1,
+            tools=[],
+            purpose=LlmCallPurpose.MAIN_LOOP,
+        )
+        assert msg1["content"].startswith("repaired-")
+        assert msg1["tool_calls"] == []
+        assert u1.input_tokens == 240
+        assert u1.output_tokens == 30
+        assert u1.cached_input_tokens == 90
+
+        ev = _read_log(log_path)
+        inits = [e for e in ev if e["method"] == "initialize"]
+        news = [e for e in ev if e["method"] == "session/new"]
+        prompts = [e for e in ev if e["method"] == "session/prompt"]
+        assert len(inits) == 1
+        assert len(news) == 1
+        assert len(prompts) == 2
+        assert prompts[0]["params"]["sessionId"] == prompts[1]["params"]["sessionId"]
+        nudge_text = prompts[1]["params"]["prompt"][0]["text"]
+        assert "Protocol error: your previous reply was not a valid JSON object" in nudge_text
+
+        # Follow-up turn reuses the same warm session
+        tl2 = [*tl1, {"role": "assistant", "content": msg1["content"]}, {"role": "user", "content": "turn 2"}]
+        msg2, u2 = await backend.complete(
+            frozen_prefix=prefix,
+            timeline=tl2,
+            tools=[],
+            purpose=LlmCallPurpose.MAIN_LOOP,
+        )
+        assert msg2["content"].startswith("reply-")
+        assert u2.cached_input_tokens > 0
+        ev2 = _read_log(log_path)
+        assert len([e for e in ev2 if e["method"] == "session/new"]) == 1
+
+
+async def test_acp_format_repair_nudge_fails_closed_preserving_warm_worker(tmp_path: Path) -> None:
+    script = _write_mock_acp(tmp_path)
+    log_path = tmp_path / "repair_fail.jsonl"
+    prefix = [{"role": "system", "content": "sys"}]
+    async with AcpPersistentBackend(
+        str(script), acp_args=(str(log_path), "non_contract_always"), timeout_sec=5.0, max_workers=1,
+    ) as backend:
+        with pytest.raises(VerktError, match="content"):
+            await backend.complete(
+                frozen_prefix=prefix,
+                timeline=[{"role": "user", "content": "turn 1"}],
+                tools=[],
+                purpose=LlmCallPurpose.MAIN_LOOP,
+            )
+        ev = _read_log(log_path)
+        pid1 = ev[0]["pid"]
+        assert _pid_alive(pid1)
+        prompts = [e for e in ev if e["method"] == "session/prompt"]
+        assert len(prompts) == 2
+        assert prompts[0]["params"]["sessionId"] == prompts[1]["params"]["sessionId"]
+        assert len(backend._workers) == 1
+        assert len(backend._workers[0].sessions) == 0
 
 
 async def test_adv6_concurrent_worker_pool_isolation_and_real_usage(tmp_path: Path) -> None:

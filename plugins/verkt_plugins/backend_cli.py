@@ -23,7 +23,7 @@ from verkt.domain.models import (
     require_pos_finite_float,
     require_pos_int,
 )
-from verkt.llm.repair import repair_tool_args
+from verkt.llm.repair import ToolArgsRepairError, repair_tool_args
 
 CliKind = Literal["gemini", "claude", "codex", "custom"]
 _VALID_KINDS: frozenset[str] = frozenset({"gemini", "claude", "codex", "custom"})
@@ -33,6 +33,9 @@ _ENV_ALLOWLIST: tuple[str, ...] = (
     "GEMINI_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY",
 )
 MAX_OUTPUT_BYTES = 2 * 1024 * 1024
+_MAX_SCAN_OFFSETS = 32
+_MAX_SCAN_CHARS = 65_536
+_BARE_TOOL_CALL_KEYS: frozenset[str] = frozenset({"id", "name", "arguments", "type"})
 _MODEL_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}")
 
 JSON_CONTRACT_PROMPT = (
@@ -121,10 +124,110 @@ def _normalize_tool_calls(raw_calls: object) -> list[dict[str, Any]]:
     return out
 
 
+class _FatalJsonScanError(ValueError):
+    """Unrecoverable JSON error (duplicate keys or non-finite constants) during contract scan."""
+
+
+def _reject_nonfinite(token: str) -> Any:
+    raise _FatalJsonScanError(f"Non-finite JSON constant rejected: {token!r}")
+
+
+def _reject_dup_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in out:
+            raise _FatalJsonScanError(f"Duplicate JSON key rejected: {k!r}")
+        out[k] = v
+    return out
+
+
+def _is_bare_tool_call(obj: dict[str, Any]) -> bool:
+    if "arguments" not in obj:
+        return False
+    raw_name = obj.get("name")
+    if not isinstance(raw_name, str) or not raw_name.strip():
+        return False
+    if not set(obj.keys()).issubset(_BARE_TOOL_CALL_KEYS):
+        return False
+    return not ("type" in obj and obj["type"] != "function")
+
+
+def _scan_contract_json(raw_text: str) -> dict[str, Any] | None:
+    scan_text = raw_text[:_MAX_SCAN_CHARS]
+    found: list[tuple[int, dict[str, Any]]] = []
+
+    pos = 0
+    fences = 0
+    while fences < _MAX_SCAN_OFFSETS:
+        fence_start = scan_text.find("```", pos)
+        if fence_start == -1:
+            break
+        nl = scan_text.find("\n", fence_start + 3)
+        if nl == -1:
+            break
+        fence_end = scan_text.find("```", nl + 1)
+        if fence_end == -1:
+            break
+        fences += 1
+        block = scan_text[nl + 1 : fence_end].strip()
+        if block:
+            try:
+                obj = json.loads(block, parse_constant=_reject_nonfinite, object_pairs_hook=_reject_dup_keys)
+                if isinstance(obj, dict):
+                    found.append((fence_start, cast(dict[str, Any], obj)))
+            except _FatalJsonScanError as exc:
+                raise VerktError(f"CLI JSON response rejected: {exc}") from exc
+            except (ValueError, RecursionError):
+                pass
+        pos = fence_end + 3
+
+    decoder = json.JSONDecoder(parse_constant=_reject_nonfinite, object_pairs_hook=_reject_dup_keys)
+    brace = scan_text.find("{")
+    attempts = 0
+    while brace != -1 and attempts < _MAX_SCAN_OFFSETS:
+        attempts += 1
+        try:
+            obj, end_pos = decoder.raw_decode(scan_text, brace)
+            if isinstance(obj, dict):
+                found.append((brace, cast(dict[str, Any], obj)))
+            brace = scan_text.find("{", end_pos)
+            continue
+        except _FatalJsonScanError as exc:
+            raise VerktError(f"CLI JSON response rejected: {exc}") from exc
+        except (ValueError, RecursionError):
+            pass
+        brace = scan_text.find("{", brace + 1)
+
+    found.sort(key=lambda item: item[0])
+    for _, candidate in reversed(found):
+        if "content" in candidate or "tool_calls" in candidate:
+            return candidate
+    return None
+
+
 def parse_cli_response(stdout_text: str) -> dict[str, Any]:
-    obj = repair_tool_args(stdout_text)
+    obj: dict[str, Any] | None = None
+    repair_err: ToolArgsRepairError | None = None
+    try:
+        obj = repair_tool_args(stdout_text)
+    except ToolArgsRepairError as exc:
+        repair_err = exc
+
+    if obj is None:
+        if isinstance(cast(object, stdout_text), str) and "{" in stdout_text:
+            obj = _scan_contract_json(stdout_text)
+        if obj is None:
+            assert repair_err is not None
+            raise repair_err
+
     if "content" not in obj and "tool_calls" not in obj:
-        raise VerktError("CLI JSON response must contain 'content' and/or 'tool_calls'")
+        if _is_bare_tool_call(obj):
+            return {"role": "assistant", "content": "", "tool_calls": _normalize_tool_calls([obj])}
+        scanned = _scan_contract_json(stdout_text) if isinstance(cast(object, stdout_text), str) else None
+        if scanned is None:
+            raise VerktError("CLI JSON response must contain 'content' and/or 'tool_calls'")
+        obj = scanned
+
     raw_content = obj.get("content", "")
     if raw_content is None:
         content = ""
