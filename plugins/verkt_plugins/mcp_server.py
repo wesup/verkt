@@ -19,6 +19,7 @@ from verkt.domain.security import norm_path
 from verkt.memory.dream import DreamConsolidator
 from verkt.memory.store import BitemporalMemoryStore
 from verkt.storage.engine import SqliteEngine
+from verkt.storage.stores import SqliteSecurityAuditStore
 
 PROTOCOL_VERSION = "2024-11-05"
 MAX_LINE_BYTES = 1_048_576
@@ -188,9 +189,18 @@ def _fact_to_dict(f: MemoryFact) -> dict[str, Any]:
 class McpServer:
     """Stdio JSON-RPC 2.0 MCP server exposing Verkt memory and stop-gate tools."""
 
-    def __init__(self, db_path: str | Path, *, allowed_root: str | Path | None = None) -> None:
+    def __init__(
+        self,
+        db_path: str | Path,
+        *,
+        allowed_root: str | Path | None = None,
+        allow_trusted_writes: bool = False,
+    ) -> None:
+        if type(allow_trusted_writes) is not bool:
+            raise ValueError("allow_trusted_writes must be a boolean")
         self._db_path = Path(db_path)
         self._allowed_root = norm_path(str(allowed_root)) if allowed_root is not None else None
+        self._allow_trusted_writes = allow_trusted_writes
         self._stop_gate = AstStopGate()
 
     async def _call_tool(
@@ -199,6 +209,7 @@ class McpServer:
         args: dict[str, Any],
         mem: BitemporalMemoryStore,
         dream: DreamConsolidator,
+        audit: SqliteSecurityAuditStore | None = None,
     ) -> dict[str, Any]:
         if name == "memory_recall":
             ns = _req_str(args, "namespace")
@@ -219,6 +230,19 @@ class McpServer:
                 raise _RpcError(-32602, f"Unsupported source_kind: {src!r}")
             prov = _req_str(args, "provenance_ref", default="mcp")
             tl_raw = _req_str(args, "trust_level", default="QUARANTINED")
+            if tl_raw.strip().upper() == "TRUSTED" and not self._allow_trusted_writes:
+                if audit is not None:
+                    await audit.log_event(
+                        "PLUGIN_REJECTED",
+                        {
+                            "source": "mcp_server",
+                            "reason": "untrusted_client_trusted_write_blocked",
+                            "namespace": ns,
+                            "entity_key": key,
+                        },
+                        now_ms=_now_ms(),
+                    )
+                raise _RpcError(-32602, "Direct TRUSTED writes are forbidden for untrusted MCP clients")
             if tl_raw not in ("QUARANTINED", "TRUSTED"):
                 raise _RpcError(-32602, f"Invalid trust_level: {tl_raw!r}")
             ts = _now_ms()
@@ -276,6 +300,7 @@ class McpServer:
         req: dict[str, Any],
         mem: BitemporalMemoryStore,
         dream: DreamConsolidator,
+        audit: SqliteSecurityAuditStore | None = None,
     ) -> dict[str, Any] | None:
         if req.get("jsonrpc") != "2.0" or not isinstance(req.get("method"), str):
             return {"jsonrpc": "2.0", "id": req.get("id"), "error": {"code": -32600, "message": "Invalid Request"}}
@@ -306,7 +331,7 @@ class McpServer:
                 t_args_raw = params.get("arguments", {})
                 if not isinstance(t_args_raw, dict):
                     raise _RpcError(-32602, "tools/call 'arguments' must be an object")
-                payload = await self._call_tool(t_name, cast(dict[str, Any], t_args_raw), mem, dream)
+                payload = await self._call_tool(t_name, cast(dict[str, Any], t_args_raw), mem, dream, audit)
                 txt = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
                 res = {"content": [{"type": "text", "text": txt}], "isError": False}
             else:
@@ -329,7 +354,7 @@ class McpServer:
         db = SqliteEngine(self._db_path)
         try:
             await db.migrate()
-            mem, dream = BitemporalMemoryStore(db), DreamConsolidator(db)
+            mem, dream, audit = BitemporalMemoryStore(db), DreamConsolidator(db), SqliteSecurityAuditStore(db)
             while True:
                 item = await asyncio.to_thread(_read_bounded_line, inp, MAX_LINE_BYTES)
                 if item is None:
@@ -349,7 +374,7 @@ class McpServer:
                         if not isinstance(parsed, dict):
                             resp = _err(None, -32600, "Invalid Request")
                         else:
-                            resp = await self.handle_message(cast(dict[str, Any], parsed), mem, dream)
+                            resp = await self.handle_message(cast(dict[str, Any], parsed), mem, dream, audit)
                 if resp is not None:
                     wire = json.dumps(resp, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n"
                     out.write(wire.encode("utf-8"))
@@ -362,9 +387,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="verkt-mcp", description="Verkt stdio JSON-RPC 2.0 MCP server.")
     p.add_argument("--db", required=True, help="Path to SQLite WAL database file.")
     p.add_argument("--allowed-root", default=None, help="Optional root directory restricting stop_gate_check.")
+    p.add_argument(
+        "--allow-trusted-writes",
+        action="store_true",
+        help="Allow direct TRUSTED memory_upsert writes (default: False, fail-closed).",
+    )
     args = p.parse_args(argv)
     try:
-        asyncio.run(McpServer(args.db, allowed_root=args.allowed_root).serve_stdio())
+        asyncio.run(
+            McpServer(
+                args.db,
+                allowed_root=args.allowed_root,
+                allow_trusted_writes=bool(args.allow_trusted_writes),
+            ).serve_stdio(),
+        )
     except KeyboardInterrupt:
         return 0
     except Exception as exc:

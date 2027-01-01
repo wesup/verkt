@@ -9,6 +9,7 @@ import inspect
 import json
 import os
 import sys
+import threading
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Collection, Sequence
@@ -18,6 +19,7 @@ from typing import Any, Literal, cast
 from verkt.aci.code_exec import CodeExecRunner
 from verkt.aci.primitives import AciPrimitives, PluginInvoker
 from verkt.aci.schemas import (
+    ArtifactReadArgs,
     CallPluginToolArgs,
     CodeExecArgs,
     FileArgs,
@@ -52,6 +54,7 @@ from verkt.kernel.ports import (
     RunRequest,
     ToolExecOutcome,
 )
+from verkt.kernel.recovery import recover_all_orphaned_runs
 from verkt.llm.providers import AnthropicBackend, OpenAICompatBackend
 from verkt.llm.repair import repair_tool_args
 from verkt.sandbox.factory import select_sandbox
@@ -82,7 +85,7 @@ VALID_BACKENDS: frozenset[str] = frozenset({
     "openai", "anthropic", "cli-gemini", "cli-claude", "cli-codex", "cli-custom", "acp-agy",
 })
 BackendName = Literal["openai", "anthropic", "cli-gemini", "cli-claude", "cli-codex", "cli-custom", "acp-agy"]
-_ALLOWED_TOOLS: frozenset[str] = frozenset({"file", "shell", "search", "code_exec", "tool_search"})
+_ALLOWED_TOOLS: frozenset[str] = frozenset({"file", "shell", "search", "code_exec", "tool_search", "artifact_read"})
 _DEFAULT_SYSTEM_PROMPT = (
     "You are Verkt, a sovereign coding and host operations agent. Reply in the user's language. "
     "Use minimal static ACI tools (file, shell, search, code_exec) to inspect or edit the workspace accurately, "
@@ -118,6 +121,7 @@ class _RunnerToolAdapter:
         grant: ExecutionGrant,
         cwd: str,
         dispatch_subcall: Callable[[str, str, dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> ToolExecOutcome:
         if intent.tool_name == "file":
             res = await asyncio.to_thread(
@@ -130,22 +134,29 @@ class _RunnerToolAdapter:
                 grant=grant,
                 cwd=cwd,
                 require_ro=(intent.risk_tier == RiskTier.RO),
+                cancel_event=cancel_event,
             )
         elif intent.tool_name == "search":
             res = await asyncio.to_thread(
-                self._primitives.execute_search, SearchArgs.model_validate(args), grant=grant, cwd=cwd,
+                self._primitives.execute_search,
+                SearchArgs.model_validate(args),
+                grant=grant,
+                cwd=cwd,
+                cancel_event=cancel_event,
             )
         elif intent.tool_name == "tool_search":
             res = await asyncio.to_thread(self._primitives.execute_tool_search, ToolSearchArgs.model_validate(args))
         elif intent.tool_name == "call_plugin_tool":
             res = await self._primitives.execute_call_plugin(CallPluginToolArgs.model_validate(args))
+        elif intent.tool_name == "artifact_read":
+            res = await self._primitives.execute_artifact_read(ArtifactReadArgs.model_validate(args))
         elif intent.tool_name == "code_exec":
             if dispatch_subcall is None:
                 raise VerktError("dispatch_subcall is required for code_exec")
             parsed = CodeExecArgs.model_validate(args)
             res = await self._code_exec.run(
                 code=parsed.code, parent_call_id=intent.tool_call_id,
-                grant=grant, cwd=cwd, dispatch_subcall=dispatch_subcall,
+                grant=grant, cwd=cwd, dispatch_subcall=dispatch_subcall, cancel_event=cancel_event,
             )
         else:
             raise ValueError(f"Unknown tool: {intent.tool_name!r}")
@@ -204,7 +215,7 @@ class _RunnerContextAdapter:
         self, tool_name: str, args_canonical_json: str, workspace_state_hash: str, *, is_read_only: bool,
     ) -> ContextDoomOutcome:
         st = self._doom.record(tool_name, args_canonical_json, workspace_state_hash, is_read_only=is_read_only)
-        return ContextDoomOutcome(st.tripped, st.reason, st.warning_message)
+        return ContextDoomOutcome(st.tripped, st.reason, st.warning_message, st.hard_stop)
 
 
 def _workspace_hash(cwd: str) -> str:
@@ -390,10 +401,21 @@ async def run_agent_task(
     system_prompt: str | None = None,
     max_review_rounds: int = 0,
     cancel_event: asyncio.Event | None = None,
+    db: SqliteEngine | None = None,
+    session_id: str | None = None,
+    lane_key: str | None = None,
 ) -> dict[str, Any]:
     """Assemble full KernelEngine + OS sandbox + SQLite WAL and run a single task."""
     require_pos_finite_float("timeout_sec", timeout_sec)
     validated_review_rounds = validate_max_review_rounds(max_review_rounds)
+    if session_id is not None and (
+        not isinstance(cast(object, session_id), str) or not session_id.strip() or "\x00" in session_id
+    ):
+        raise ValueError("session_id must be a non-empty string without NUL bytes")
+    if lane_key is not None and (
+        not isinstance(cast(object, lane_key), str) or not lane_key.strip() or "\x00" in lane_key
+    ):
+        raise ValueError("lane_key must be a non-empty string without NUL bytes")
     resolved_effort = validate_effort(
         effort if effort is not None else (os.environ.get("VERKT_EFFORT", "").strip() or "low"),
     )
@@ -417,7 +439,8 @@ async def run_agent_task(
         if model_backend is None
         else model_backend
     )
-    db: SqliteEngine | None = None
+    owns_db = db is None
+    active_db: SqliteEngine | None = db
     try:
         use_stop_gate = (ws / ".git").exists() if stop_gate is None else stop_gate
         gate = AstStopGate() if use_stop_gate else None
@@ -451,22 +474,44 @@ async def run_agent_task(
         mandate_provider = _build_mandate_provider(owner_secret, mandate_approver)
         eff_prompt = _effective_system_prompt(system_prompt, plugin_catalog)
 
-        db = SqliteEngine(st_dir / "verkt.db")
-        await db.migrate()
-        sessions = SqliteRunStore(db)
-        primitives = AciPrimitives(sandbox, plugin_catalog=plugin_catalog, plugin_invoker=plugin_invoker)
+        if owns_db:
+            active_db = SqliteEngine(st_dir / "verkt.db")
+            await active_db.migrate()
+        assert active_db is not None
+        sessions = SqliteRunStore(active_db)
+        leases = SqliteLaneLeaseStore(active_db)
+        intents = SqliteToolIntentStore(active_db)
+        if owns_db:
+            await recover_all_orphaned_runs(sessions, intents, leases)
+        run_id = str(uuid.uuid4())
+        active_session_id = session_id.strip() if session_id is not None else f"cli-{run_id[:8]}"
+        artifact_store = SqliteArtifactStore(active_db, st_dir / "blobs")
+
+        async def _read_artifact(artifact_id: str, offset: int, limit: int) -> tuple[int, str]:
+            res = await artifact_store.read_redacted(
+                artifact_id, session_id=active_session_id, offset=offset, limit=limit,
+            )
+            if res is None:
+                return 1, f"Artifact not found or forbidden: {artifact_id}"
+            chunk, total = res
+            text = sanitize_untrusted_input(chunk.decode("utf-8", errors="replace"))
+            return 0, f"[artifact_id={artifact_id} offset={offset} total_bytes={total}]\n{text}"
+
+        primitives = AciPrimitives(
+            sandbox, plugin_catalog=plugin_catalog, plugin_invoker=plugin_invoker, artifact_reader=_read_artifact,
+        )
         deps = KernelDeps(
             model=active_backend,
             pep=CorePolicyEnforcementPoint(owner_secret),
             sandbox=sandbox,
-            leases=SqliteLaneLeaseStore(db),
-            intents=SqliteToolIntentStore(db),
-            ledger=SqliteCostLedger(db),
-            audit=SqliteSecurityAuditStore(db),
+            leases=leases,
+            intents=intents,
+            ledger=SqliteCostLedger(active_db),
+            audit=SqliteSecurityAuditStore(active_db),
             sessions=sessions,
             tools=_RunnerToolAdapter(primitives, CodeExecRunner(sandbox), plugin_catalog=plugin_catalog),
             context=_RunnerContextAdapter(
-                SqliteArtifactStore(db, st_dir / "blobs"),
+                artifact_store,
                 max_context_tokens,
                 system_prompt=eff_prompt,
             ),
@@ -475,7 +520,6 @@ async def run_agent_task(
             mandate_provider=mandate_provider,
             workspace_hasher=_workspace_hash,
         )
-        run_id = str(uuid.uuid4())
         grant = _build_grant(
             run_id,
             ws,
@@ -484,8 +528,9 @@ async def run_agent_task(
             allow_network=allow_network,
             max_review_rounds=validated_review_rounds,
         )
+        active_lane_key = lane_key.strip() if lane_key is not None else f"cli:{ws.resolve()}"
         req = RunRequest(
-            session_id=f"cli-{run_id[:8]}", lane_key=f"cli:{ws}", prompt=prompt,
+            session_id=active_session_id, lane_key=active_lane_key, prompt=prompt,
             grant=grant, run_id=run_id, worktree_path=str(ws) if gate is not None else None,
         )
         result, review_meta = await execute_with_review(
@@ -514,8 +559,8 @@ async def run_agent_task(
         }
     finally:
         try:
-            if db is not None:
-                await db.close()
+            if owns_db and active_db is not None:
+                await active_db.close()
         finally:
             if owns_backend:
                 await _close_backend(active_backend)

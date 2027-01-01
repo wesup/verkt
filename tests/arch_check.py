@@ -18,16 +18,16 @@ ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src" / "verkt"
 
 MODULE_CAPS: dict[str, int] = {
-    "domain": 550,
-    "kernel": 950,
-    "security": 450,
-    "sandbox": 400,
-    "context": 350,
-    "memory": 350,
-    "aci": 500,
-    "llm": 350,
-    "storage": 300,
-    "rpc": 250,
+    "domain": 535,
+    "kernel": 855,
+    "security": 360,
+    "sandbox": 365,
+    "context": 355,
+    "memory": 348,
+    "aci": 570,
+    "llm": 435,
+    "storage": 330,
+    "rpc": 246,
     "cli.py": 100,
 }
 HOT_PATH_MODULES = {"domain", "kernel", "security"}

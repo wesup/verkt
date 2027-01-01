@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import shutil
@@ -59,6 +60,7 @@ class CodeExecRunner:
 
     async def run(
         self, *, code: str, parent_call_id: str, grant: ExecutionGrant, cwd: str, dispatch_subcall: DispatchSubcall,
+        cancel_event: threading.Event | None = None,
     ) -> ToolExecResult:
         t0 = time.monotonic()
         base_dir = self._runtime_dir or Path(os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir())
@@ -130,6 +132,19 @@ class CodeExecRunner:
                     in_flight -= 1
                 writer.close()
 
+        watch_task: asyncio.Task[None] | None = None
+        if cancel_event is not None:
+            if cancel_event.is_set():
+                kill_event.set()
+            else:
+                async def _watch_cancel() -> None:
+                    while not kill_event.is_set():
+                        if cancel_event.is_set():
+                            kill_event.set()
+                            return
+                        await asyncio.sleep(0.02)
+
+                watch_task = asyncio.create_task(_watch_cancel())
         try:
             server = await asyncio.start_unix_server(_handle, path=str(sock_path))
             os.chmod(sock_path, 0o600)
@@ -140,6 +155,10 @@ class CodeExecRunner:
                 stdin_bytes=code.encode("utf-8"), cancel_event=kill_event,
             )
         finally:
+            if watch_task is not None:
+                watch_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await watch_task
             if server is not None:
                 server.close()
                 await server.wait_closed()

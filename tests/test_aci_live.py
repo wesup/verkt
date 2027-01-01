@@ -62,7 +62,7 @@ def test_core_tool_schemas_deterministic_and_compact() -> None:
     c2 = json.dumps(s2, sort_keys=True, separators=(",", ":"))
     assert c1 == c2
     names = [item["name"] for item in s1]
-    assert names == ["shell", "file", "search", "code_exec", "tool_search", "call_plugin_tool"]
+    assert names == ["shell", "file", "search", "code_exec", "tool_search", "call_plugin_tool", "artifact_read"]
     # Conservative token bound (<= 1200 tokens at ~3.5 chars/token)
     assert len(c1) <= 1200 * 3.5
 
@@ -438,3 +438,53 @@ def test_ast_stop_gate_live_git_repo(tmp_path: Path) -> None:
     assert any("untracked_hook.sh" in v and ("-n" in v or "--no-verify" in v) for v in violations)
     assert any("untracked_hook.sh" in v and "HUSKY=0" in v for v in violations)
     assert sum(1 for v in violations if "untracked_hook.sh" in v and "core.hooksPath" in v) >= 2
+
+
+async def test_adv5_artifact_read_tool_e2e(tmp_path: Path) -> None:
+    from verkt.aci import ArtifactReadArgs
+    from verkt.context import OutputOffloader
+    from verkt.security import clean_cut_redact, sanitize_untrusted_input
+    from verkt.storage import SqliteArtifactStore, SqliteEngine, SqliteRunStore
+
+    engine = SqliteEngine(tmp_path / "verkt.db")
+    await engine.migrate()
+    try:
+        sessions = SqliteRunStore(engine)
+        await sessions.ensure_session(
+            session_id="sess-1", lane_key="l-1", channel_id="cli", workspace_root=str(tmp_path),
+            model_profile="frontier", prefix_hash="ph", now_ms=9_000,
+        )
+        await sessions.ensure_session(
+            session_id="sess-other", lane_key="l-other", channel_id="cli", workspace_root=str(tmp_path),
+            model_profile="frontier", prefix_hash="ph", now_ms=9_000,
+        )
+        store = SqliteArtifactStore(engine, tmp_path / "blobs")
+        offloader = OutputOffloader(store, redactor=clean_cut_redact)
+        big_out = "\n".join(f"line-{i:04d}: payload-data" for i in range(400))
+        off = await offloader.process(
+            session_id="sess-1", run_id=None, kind="tool_offload", raw_text=big_out, now_ms=10_000,
+        )
+        assert off.offloaded and off.artifact_id is not None
+
+        async def _reader(aid: str, offset: int, limit: int) -> tuple[int, str]:
+            res = await store.read_redacted(aid, session_id="sess-1", offset=offset, limit=limit)
+            if res is None:
+                return 1, "not found"
+            chunk, total = res
+            return 0, f"[total={total}]\n" + sanitize_untrusted_input(chunk.decode("utf-8", errors="replace"))
+
+        assert classify_tool_call("artifact_read", {"artifact_id": off.artifact_id}, str(tmp_path)) == (RiskTier.RO, ())
+        prims = AciPrimitives(BubblewrapSandbox(), artifact_reader=_reader)
+        r1 = await prims.execute_artifact_read(ArtifactReadArgs(artifact_id=off.artifact_id, offset=0, limit=120))
+        assert r1.exit_code == 0
+        assert r1.output_taint == TaintLevel.UNTRUSTED_DATA
+        assert "line-0000: payload-data" in r1.output
+
+        # Cross-session artifact rejected
+        other_id = await store.store_redacted("sess-other", None, "tool_offload", b"SECRET_OTHER", 4, 10_001)
+        r2 = await prims.execute_artifact_read(ArtifactReadArgs(artifact_id=other_id, offset=0, limit=100))
+        assert r2.exit_code == 1
+        assert r2.output_taint == TaintLevel.UNTRUSTED_DATA
+        assert "SECRET_OTHER" not in r2.output
+    finally:
+        await engine.close()

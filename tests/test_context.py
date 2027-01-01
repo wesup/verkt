@@ -373,3 +373,81 @@ def test_context_builder_request_assembly_and_epoch_compaction() -> None:
         ContextBuilder(max_context_tokens=1000, compaction_ratio=1.2)
     with pytest.raises(ValueError):
         builder.check_compaction(prefix, short_timeline, current_epoch=-1)
+
+
+def test_estimate_tokens_cyrillic_and_code() -> None:
+    ascii_plain = "a" * 40
+    code_heavy = "{}[]();:=+-*/!@#$%^&*()" * 2  # 46 punctuation chars
+    cyrillic = "Привет мир тест " * 3  # non-ASCII Cyrillic
+    assert estimate_tokens(ascii_plain) == 10
+    assert estimate_tokens(code_heavy) > estimate_tokens("a" * len(code_heavy))
+    assert estimate_tokens(cyrillic) > estimate_tokens("a" * len(cyrillic))
+
+
+def test_compaction_condenses_long_user_and_assistant_turns_preserving_prefix_and_tool_calls() -> None:
+    prefix = build_frozen_prefix(core_instructions="You are Verkt.", tools=CORE_TOOLS, profile=ModelProfile.FRONTIER)
+    hash_before = prefix.prefix_hash
+    builder = ContextBuilder(
+        max_context_tokens=1000, compaction_ratio=0.75, keep_recent_turns=2, max_old_turn_chars=1200,
+    )
+    long_user = "U" * 500 + "M" * 600 + "E" * 500
+    long_asst = "A" * 500 + "N" * 600 + "Z" * 500
+    tcs = [{"id": "tc1", "name": "file", "arguments": '{"op":"read_range","path":"a.py"}'}]
+    timeline: list[dict[str, Any]] = [
+        {"role": "user", "content": long_user},
+        {"role": "assistant", "content": long_asst, "tool_calls": tcs},
+        {"role": "user", "content": "Recent user turn"},
+        {"role": "assistant", "content": "Recent assistant turn"},
+    ]
+    plan = builder.check_compaction(prefix, timeline, current_epoch=0)
+    assert plan.needed is True
+    assert plan.next_epoch == 1
+    assert prefix.prefix_hash == hash_before
+    c_user = str(plan.compacted_turns[0]["content"])
+    c_asst = str(plan.compacted_turns[1]["content"])
+    assert "[COMPACTED_TURN role=user omitted_chars=800]" in c_user
+    assert c_user.startswith("U" * 400) and c_user.endswith("E" * 400)
+    assert "[COMPACTED_TURN role=assistant omitted_chars=800]" in c_asst
+    assert plan.compacted_turns[1]["tool_calls"] == tcs
+    assert plan.compacted_turns[2:] == timeline[2:]
+
+
+def test_compaction_small_max_old_turn_chars_no_negative_omitted() -> None:
+    prefix = build_frozen_prefix(core_instructions="You are Verkt.", tools=CORE_TOOLS, profile=ModelProfile.FRONTIER)
+    builder = ContextBuilder(
+        max_context_tokens=500, compaction_ratio=0.75, keep_recent_turns=1, max_old_turn_chars=500,
+    )
+    turn_600 = "A" * 200 + "M" * 200 + "Z" * 200
+    assert len(turn_600) == 600
+    timeline: list[dict[str, Any]] = [
+        {"role": "user", "content": turn_600},
+        {"role": "assistant", "content": "Recent assistant turn"},
+    ]
+    plan = builder.check_compaction(prefix, timeline, current_epoch=0)
+    assert plan.needed is True
+    compacted = str(plan.compacted_turns[0]["content"])
+    assert "omitted_chars=-" not in compacted
+    assert "[COMPACTED_TURN role=user omitted_chars=268]" in compacted
+    assert len(compacted) < len(turn_600)
+    assert compacted.startswith("A" * 166) and compacted.endswith("Z" * 166)
+
+
+def test_doom_loop_alternating_cycle_and_hard_stop() -> None:
+    breaker = DoomLoopBreaker(window_size=16, repeat_limit=3, readonly_repeat_limit=4, hard_stop_limit=6)
+    # Period-2 alternating cycle: A -> B -> A -> B warns; A -> B -> A -> B -> A -> B hard-stops
+    s1 = breaker.record("file", '{"path":"a.py"}', "ws-1", is_read_only=True)
+    s2 = breaker.record("file", '{"path":"b.py"}', "ws-1", is_read_only=True)
+    s3 = breaker.record("file", '{"path":"a.py"}', "ws-1", is_read_only=True)
+    s4 = breaker.record("file", '{"path":"b.py"}', "ws-1", is_read_only=True)
+    assert not s1.tripped and not s2.tripped and not s3.tripped
+    assert s4.tripped is True and s4.hard_stop is False and s4.reason == "DOOM_LOOP_TRIPPED"
+    s5 = breaker.record("file", '{"path":"a.py"}', "ws-1", is_read_only=True)
+    s6 = breaker.record("file", '{"path":"b.py"}', "ws-1", is_read_only=True)
+    assert s5.tripped is True and s5.hard_stop is False
+    assert s6.tripped is True and s6.hard_stop is True and s6.reason == "DOOM_LOOP_HARD_STOP"
+
+    # 6x identical repeat -> hard_stop=True
+    breaker.reset()
+    states = [breaker.record("shell", '{"cmd":"ls"}', "ws-2", is_read_only=True) for _ in range(6)]
+    assert all(not st.hard_stop for st in states[:5])
+    assert states[5].tripped is True and states[5].hard_stop is True and states[5].reason == "DOOM_LOOP_HARD_STOP"

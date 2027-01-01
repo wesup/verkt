@@ -152,7 +152,9 @@ class SseAccumulator:
             b = self._tools[idx]
             if not b.call_id or not b.name:
                 raise StreamTruncatedError(f"Incomplete tool call at index {idx}")
-            ar = "".join(b.args) or (json.dumps(b.init_in, separators=(",", ":")) if b.init_in is not None else "")
+            raw_ar = "".join(b.args)
+            fallback = json.dumps(b.init_in, separators=(",", ":")) if b.init_in is not None else "{}"
+            ar = raw_ar if raw_ar.strip() else fallback
             tcs.append({"id": b.call_id, "name": b.name, "arguments": ar})
         usage = RawUsage(self._in, self._cached, self._write, self._out)
         return {"role": "assistant", "content": "".join(self._text), "tool_calls": tcs}, usage

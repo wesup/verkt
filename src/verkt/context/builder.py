@@ -23,25 +23,43 @@ def _estimate_turn_tokens(turn: dict[str, Any]) -> int:
     return estimate_tokens(json.dumps(turn, sort_keys=True, separators=(",", ":"), allow_nan=False))
 
 
-def _compact_tool_turn(turn: dict[str, Any]) -> dict[str, Any]:
-    artifact_id = turn.get("offload_artifact_id") or turn.get("artifact_id") or "inline"
-    compacted = dict(turn)
-    compacted["content"] = f"[COMPACTED_TOOL_OUTPUT artifact_id={artifact_id}]"
-    return compacted
+def _compact_turn(turn: dict[str, Any], max_old_turn_chars: int) -> dict[str, Any]:
+    role = turn.get("role")
+    if role == "tool":
+        artifact_id = turn.get("offload_artifact_id") or turn.get("artifact_id") or "inline"
+        compacted = dict(turn)
+        compacted["content"] = f"[COMPACTED_TOOL_OUTPUT artifact_id={artifact_id}]"
+        return compacted
+    content = turn.get("content")
+    if role in ("user", "assistant") and isinstance(content, str) and len(content) > max_old_turn_chars:
+        keep = min(400, max(1, max_old_turn_chars // 3))
+        omitted = len(content) - 2 * keep
+        if omitted > 0:
+            compacted = dict(turn)
+            compacted["content"] = (
+                f"{content[:keep]}\n... [COMPACTED_TURN role={role} omitted_chars={omitted}] ...\n{content[-keep:]}"
+            )
+            return compacted
+    return dict(turn)
 
 
 class ContextBuilder:
     """Assembles (frozen_prefix, timeline, ephemeral_tail) and plans epoch compaction."""
 
-    def __init__(self, max_context_tokens: int, compaction_ratio: float = 0.75, keep_recent_turns: int = 6) -> None:
+    def __init__(
+        self, max_context_tokens: int, compaction_ratio: float = 0.75,
+        keep_recent_turns: int = 6, max_old_turn_chars: int = 1200,
+    ) -> None:
         require_pos_int("max_context_tokens", max_context_tokens)
         require_pos_finite_float("compaction_ratio", compaction_ratio)
         if compaction_ratio > 1.0:
             raise ValueError(f"compaction_ratio must be <= 1.0, got {compaction_ratio!r}")
         require_nonneg_int("keep_recent_turns", keep_recent_turns)
+        require_pos_int("max_old_turn_chars", max_old_turn_chars)
         self._max_context_tokens = max_context_tokens
         self._compaction_ratio = compaction_ratio
         self._keep_recent_turns = keep_recent_turns
+        self._max_old_turn_chars = max_old_turn_chars
 
     def build_request(
         self,
@@ -69,7 +87,7 @@ class ContextBuilder:
 
         cutoff = max(0, len(timeline) - self._keep_recent_turns)
         compacted = [
-            _compact_tool_turn(turn) if (idx < cutoff and turn.get("role") == "tool") else dict(turn)
+            _compact_turn(turn, self._max_old_turn_chars) if idx < cutoff else dict(turn)
             for idx, turn in enumerate(timeline)
         ]
         return CompactionPlan(True, current_epoch + 1, compacted, total_tokens)

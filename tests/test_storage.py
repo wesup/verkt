@@ -183,3 +183,54 @@ async def test_wal_engine_fencing_toctou_and_recovery(tmp_path: Path) -> None:
         assert bak.exists() and bak.stat().st_size > 0
     finally:
         await engine.close()
+
+
+async def test_artifact_store_read_redacted_isolation_and_symlink_rejection(tmp_path: Path) -> None:
+    from verkt.storage import SqliteRunStore
+
+    engine = SqliteEngine(tmp_path / "art.db")
+    await engine.migrate()
+    try:
+        sessions = SqliteRunStore(engine)
+        await sessions.ensure_session(
+            session_id="sess-A", lane_key="l-A", channel_id="cli", workspace_root=str(tmp_path),
+            model_profile="frontier", prefix_hash="ph", now_ms=9_000,
+        )
+        blobs = tmp_path / "blobs"
+        artifacts = SqliteArtifactStore(engine, blobs)
+        payload = b"0123456789abcdefghijklmnopqrstuvwxyz"
+        art_id = await artifacts.store_redacted("sess-A", None, "tool_offload", payload, 10, 10_000)
+
+        # Normal paginated read for owning session
+        got = await artifacts.read_redacted(art_id, session_id="sess-A", offset=10, limit=6)
+        assert got == (b"abcdef", len(payload))
+
+        # Cross-session access rejected (fail-closed)
+        assert await artifacts.read_redacted(art_id, session_id="sess-B", offset=0, limit=100) is None
+
+        # Path traversal in DB rel_path rejected
+        await engine.run_write(
+            lambda c: c.execute(
+                "INSERT INTO artifacts(artifact_id,content_sha256,session_id,run_id,kind,rel_path,"
+                "byte_size,token_estimate,redacted,created_at_ms) "
+                "VALUES ('art-trav','deadbeef','sess-A',NULL,'tool_offload','../art.db',10,3,1,10001)"
+            )
+        )
+        assert await artifacts.read_redacted("art-trav", session_id="sess-A") is None
+
+        # Symlink inside blobs_dir pointing outside rejected
+        secret_file = tmp_path / "outside_secret.txt"
+        secret_file.write_text("TOP_SECRET", encoding="utf-8")
+        sym_dir = blobs / "sy"
+        sym_dir.mkdir(parents=True, exist_ok=True)
+        (sym_dir / "escape").symlink_to(secret_file)
+        await engine.run_write(
+            lambda c: c.execute(
+                "INSERT INTO artifacts(artifact_id,content_sha256,session_id,run_id,kind,rel_path,"
+                "byte_size,token_estimate,redacted,created_at_ms) "
+                "VALUES ('art-sym','cafebabe','sess-A',NULL,'tool_offload','sy/escape',10,3,1,10002)"
+            )
+        )
+        assert await artifacts.read_redacted("art-sym", session_id="sess-A") is None
+    finally:
+        await engine.close()

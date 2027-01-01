@@ -7,9 +7,10 @@ import json
 import os
 import secrets
 import sqlite3
+import stat
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from verkt import domain as dm
 from verkt.storage.engine import SqliteEngine
@@ -199,6 +200,39 @@ class SqliteArtifactStore:
 
         return await self._engine.run_write(_op)
 
+    async def read_redacted(
+        self, artifact_id: str, *, session_id: str | None = None, offset: int = 0, limit: int = 8000,
+    ) -> tuple[bytes, int] | None:
+        if not isinstance(cast(object, artifact_id), str) or not artifact_id.strip() or "\x00" in artifact_id:
+            return None
+        if type(offset) is not int or offset < 0 or type(limit) is not int or limit <= 0:
+            raise ValueError("offset must be >= 0 and limit > 0")
+        q = "SELECT session_id, rel_path FROM artifacts WHERE artifact_id=?"
+        row = await self._engine.run_read(lambda c: c.execute(q, (artifact_id,)).fetchone())
+        if row is None or (session_id is not None and str(row["session_id"]) != session_id):
+            return None
+        rel = str(row["rel_path"] or "")
+        rel_p = Path(rel)
+        if not rel or "\x00" in rel or rel_p.is_absolute() or ".." in rel_p.parts:
+            return None
+        cur = self._blobs_dir
+        for part in rel_p.parts:
+            if (cur := cur / part).is_symlink():
+                return None
+        if not cur.resolve().is_relative_to(self._blobs_dir.resolve()):
+            return None
+        try:
+            fd = os.open(cur, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        except OSError:
+            return None
+        try:
+            if not stat.S_ISREG((st := os.fstat(fd)).st_mode):
+                return None
+            os.lseek(fd, min(offset, st.st_size), os.SEEK_SET)
+            return os.read(fd, limit), st.st_size
+        finally:
+            os.close(fd)
+
 
 class SqliteRunStore(_Store):
     """Session, run, fenced append-only turns, and crash-recovery intent queries."""
@@ -270,7 +304,8 @@ class SqliteRunStore(_Store):
         return await self._engine.run_read(lambda c: [dict(r) for r in c.execute(q, (session_id, compaction_epoch))])
 
     async def list_dispatched_intents(self, run_id: str | None = None) -> list[dict[str, Any]]:
-        q = ("SELECT ti.*, r.session_id, s.compaction_epoch FROM tool_intents ti JOIN runs r ON r.run_id=ti.run_id "
+        q = ("SELECT ti.*, r.session_id, s.compaction_epoch, s.lane_key, s.prefix_hash "
+             "FROM tool_intents ti JOIN runs r ON r.run_id=ti.run_id "
              "JOIN sessions s ON s.session_id=r.session_id LEFT JOIN tool_receipts tr ON tr.intent_id=ti.intent_id "
              "WHERE ti.status='DISPATCHED' AND tr.receipt_id IS NULL AND (? IS NULL OR ti.run_id=?) "
              "ORDER BY ti.step_idx ASC, ti.created_at_ms ASC")

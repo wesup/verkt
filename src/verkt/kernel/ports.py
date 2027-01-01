@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
@@ -85,6 +86,7 @@ class ToolExecutionPort(Protocol):
     async def execute(
         self, intent: ToolIntent, args: dict[str, Any], *, grant: ExecutionGrant, cwd: str,
         dispatch_subcall: Callable[[str, str, dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> ToolExecOutcome: ...
 
 
@@ -99,6 +101,7 @@ class ContextDoomOutcome:
     tripped: bool
     reason: str | None
     warning_message: str | None
+    hard_stop: bool = False
 
 
 @dataclass(frozen=True, slots=True)

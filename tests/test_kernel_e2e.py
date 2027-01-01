@@ -304,7 +304,7 @@ class RealContextAdapter:
         self, tool_name: str, args_canonical_json: str, workspace_state_hash: str, *, is_read_only: bool,
     ) -> ContextDoomOutcome:
         st = self._doom.record(tool_name, args_canonical_json, workspace_state_hash, is_read_only=is_read_only)
-        return ContextDoomOutcome(st.tripped, st.reason, st.warning_message)
+        return ContextDoomOutcome(st.tripped, st.reason, st.warning_message, st.hard_stop)
 
 
 def _build_deps(
@@ -1017,5 +1017,294 @@ async def test_kernel_e2e_compacted_session_resume_and_orphan_recovery_taint(tmp
         run2_row = await _q_one(db, "SELECT taint_level, taint_reason FROM runs WHERE run_id=?", (res2.run_id,))
         assert run2_row["taint_level"] == "UNTRUSTED_DATA"
         assert run2_row["taint_reason"] == "crash_recovery_orphan_repaired"
+    finally:
+        await db.close()
+
+
+@NEEDS_BWRAP
+async def test_adv3_cancel_event_kills_live_bwrap_and_model_complete(tmp_path: Path) -> None:
+    import threading
+    import time
+
+    from verkt.domain.models import CapabilityMatrix, LlmUsage
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    db = SqliteEngine(tmp_path / "verkt.db")
+    await db.migrate()
+
+    class _CancelToolAdapter(RealToolAdapter):
+        async def execute(
+            self,
+            intent: ToolIntent,
+            args: dict[str, Any],
+            *,
+            grant: ExecutionGrant,
+            cwd: str,
+            dispatch_subcall: Callable[[str, str, dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
+            cancel_event: threading.Event | None = None,
+        ) -> ToolExecOutcome:
+            if intent.tool_name == "shell":
+                res = await asyncio.to_thread(
+                    self._primitives.execute_shell,
+                    ShellArgs.model_validate(args),
+                    grant=grant,
+                    cwd=cwd,
+                    require_ro=(intent.risk_tier == RiskTier.RO),
+                    cancel_event=cancel_event,
+                )
+                return ToolExecOutcome(res.exit_code, res.output, res.output_taint, res.boundary_facts, res.duration_ms)
+            return await super().execute(intent, args, grant=grant, cwd=cwd, dispatch_subcall=dispatch_subcall)
+
+    turns = [
+        _script_turn(tool_calls=[("tc_sleep", "shell", json.dumps({"cmd": "sleep 30 & wait", "readonly": True}))]),
+        _script_turn(content="Should not reach"),
+    ]
+    try:
+        async with _scripted_sse_server(turns) as (base_url, _):
+            sb = BubblewrapSandbox()
+            deps = _build_deps(db=db, blobs_dir=tmp_path / "blobs", base_url=base_url, sandbox=sb)
+            deps = KernelDeps(
+                model=deps.model, pep=deps.pep, sandbox=deps.sandbox, leases=deps.leases,
+                intents=deps.intents, ledger=deps.ledger, audit=deps.audit, sessions=deps.sessions,
+                tools=_CancelToolAdapter(AciPrimitives(sb), CodeExecRunner(sb)), context=deps.context,
+            )
+            cancel_ev = asyncio.Event()
+
+            async def _trigger() -> None:
+                await asyncio.sleep(0.1)
+                cancel_ev.set()
+
+            grant = ExecutionGrant(
+                grant_id="g-cancel", workspace_root=str(ws), ro_paths=(str(ws),), rw_paths=(),
+                allowed_tools=frozenset({"shell"}),
+            )
+            t0 = time.monotonic()
+            trig = asyncio.create_task(_trigger())
+            res = await KernelEngine(deps).run(
+                RunRequest(session_id="s-cancel", lane_key="l-cancel", prompt="Run sleep", grant=grant),
+                cancel_event=cancel_ev,
+            )
+            await trig
+            elapsed = time.monotonic() - t0
+            assert res.phase == RunPhase.CANCELLED
+            assert res.error_code == "CANCELLED"
+            assert elapsed < 1.0
+
+        # Also verify cancel_event interrupts slow model.complete()
+        class _SlowModel:
+            def capabilities(self) -> CapabilityMatrix:
+                return CapabilityMatrix("slow", "slow-1", 32000, True, False, False, 0.0, 0.0, 0.0)
+
+            async def complete(
+                self, *, frozen_prefix: Sequence[dict[str, Any]], timeline: Sequence[dict[str, Any]],
+                ephemeral_tail: Sequence[dict[str, Any]] = (), tools: Sequence[dict[str, Any]],
+                purpose: Any,
+            ) -> tuple[dict[str, Any], LlmUsage]:
+                await asyncio.sleep(10.0)
+                return {"role": "assistant", "content": "late"}, LlmUsage(1, 0, 0, 1, 0.0, 10)
+
+        deps2 = KernelDeps(
+            model=_SlowModel(), pep=deps.pep, sandbox=deps.sandbox, leases=deps.leases,
+            intents=deps.intents, ledger=deps.ledger, audit=deps.audit, sessions=deps.sessions,
+            tools=deps.tools, context=deps.context,
+        )
+        cancel_ev2 = asyncio.Event()
+
+        async def _trigger2() -> None:
+            await asyncio.sleep(0.05)
+            cancel_ev2.set()
+
+        t1 = time.monotonic()
+        trig2 = asyncio.create_task(_trigger2())
+        res2 = await KernelEngine(deps2).run(
+            RunRequest(session_id="s-cancel2", lane_key="l-cancel2", prompt="Slow model", grant=grant),
+            cancel_event=cancel_ev2,
+        )
+        await trig2
+        assert res2.phase == RunPhase.CANCELLED and res2.error_code == "CANCELLED"
+        assert (time.monotonic() - t1) < 0.5
+    finally:
+        await db.close()
+
+
+async def test_adv4_recover_all_orphaned_runs_skips_active_lane_and_repairs_crashed(tmp_path: Path) -> None:
+    from verkt.kernel import recover_all_orphaned_runs
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    db = SqliteEngine(tmp_path / "verkt.db")
+    await db.migrate()
+    try:
+        sessions = SqliteRunStore(db)
+        intents = SqliteToolIntentStore(db)
+        leases = SqliteLaneLeaseStore(db)
+        now = 1_750_000_000_000
+        grant = ExecutionGrant(
+            grant_id="g-rec-all", workspace_root=str(ws), ro_paths=(str(ws),), rw_paths=(str(ws),),
+            allowed_tools=frozenset({"file"}),
+        )
+        # Lane A: LIVE (holds active lease)
+        await sessions.ensure_session(
+            session_id="sess-A", lane_key="lane-A", channel_id="cli", workspace_root=str(ws),
+            model_profile="frontier", prefix_hash="ph-A", now_ms=now,
+        )
+        await sessions.create_run(
+            run_id="run-A", root_run_id="run-A", parent_run_id=None, session_id="sess-A",
+            role="primary", grant=grant, taint_level=TaintLevel.TRUSTED_USER, worktree_path=None, now_ms=now,
+        )
+        tok_a = await leases.acquire("lane-A", "run-A", 60_000, now)
+        int_a = ToolIntent(
+            "int-A", "run-A", 0, "call-A", "file", '{"op":"read_range","path":"a.txt"}',
+            RiskTier.RO, TaintLevel.TRUSTED_USER,
+        )
+        await intents.record_intent(int_a, PolicyDecision(True, "ok"), lane_key="lane-A", lease_token=tok_a, now_ms=now)
+
+        # Lane B: CRASHED (lease expired / released, has both RO and RW DISPATCHED intents)
+        await sessions.ensure_session(
+            session_id="sess-B", lane_key="lane-B", channel_id="cli", workspace_root=str(ws),
+            model_profile="frontier", prefix_hash="ph-B", now_ms=now,
+        )
+        await sessions.create_run(
+            run_id="run-B", root_run_id="run-B", parent_run_id=None, session_id="sess-B",
+            role="primary", grant=grant, taint_level=TaintLevel.TRUSTED_USER, worktree_path=None, now_ms=now,
+        )
+        tok_b = await leases.acquire("lane-B", "run-B", 1_000, now)
+        int_b_ro = ToolIntent(
+            "int-B-ro", "run-B", 0, "call-B-ro", "file", '{"op":"read_range","path":"b.txt"}',
+            RiskTier.RO, TaintLevel.TRUSTED_USER,
+        )
+        int_b_rw = ToolIntent(
+            "int-B-rw", "run-B", 1, "call-B-rw", "file", '{"op":"write_new","path":"b.txt","content":"x"}',
+            RiskTier.RW_WORKTREE, TaintLevel.TRUSTED_USER,
+        )
+        await intents.record_intent(
+            int_b_ro, PolicyDecision(True, "ok"), lane_key="lane-B", lease_token=tok_b, now_ms=now,
+        )
+        await intents.record_intent(
+            int_b_rw, PolicyDecision(True, "ok"), lane_key="lane-B", lease_token=tok_b, now_ms=now,
+        )
+        await leases.release("lane-B", "run-B", tok_b)
+
+        reports = await recover_all_orphaned_runs(sessions, intents, leases, now_ms=now + 500)
+        assert len(reports) == 1
+        assert set(reports[0].repaired_orphan_ids) == {"int-B-ro", "int-B-rw"}
+
+        # Lane A untouched (still DISPATCHED)
+        row_a = await _q_one(db, "SELECT status FROM tool_intents WHERE intent_id='int-A'")
+        assert row_a["status"] == "DISPATCHED"
+
+        # Lane B intents repaired & run marked FAILED / CRASH_RECOVERED
+        row_b_ro = await _q_one(db, "SELECT status, attempt FROM tool_intents WHERE intent_id='int-B-ro'")
+        row_b_rw = await _q_one(db, "SELECT status FROM tool_intents WHERE intent_id='int-B-rw'")
+        run_b = await _q_one(db, "SELECT phase, error_code FROM runs WHERE run_id='run-B'")
+        assert row_b_ro["status"] == "ORPHAN_REPAIRED" and int(row_b_ro["attempt"]) == 2
+        assert row_b_rw["status"] == "ORPHAN_REPAIRED"
+        assert run_b["phase"] == "FAILED" and run_b["error_code"] == "CRASH_RECOVERED"
+    finally:
+        await db.close()
+
+
+@NEEDS_BWRAP
+async def test_kernel_e2e_doom_loop_hard_stop(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "a.txt").write_text("alpha\n", encoding="utf-8")
+    (ws / "b.txt").write_text("beta\n", encoding="utf-8")
+    db = SqliteEngine(tmp_path / "verkt.db")
+    await db.migrate()
+
+    a_args = json.dumps({"op": "read_range", "path": "a.txt"})
+    b_args = json.dumps({"op": "read_range", "path": "b.txt"})
+    turns = [
+        _script_turn(tool_calls=[(f"tc_{i}", "file", a_args if i % 2 == 0 else b_args)])
+        for i in range(8)
+    ]
+    try:
+        async with _scripted_sse_server(turns) as (base_url, _):
+            deps = _build_deps(db=db, blobs_dir=tmp_path / "blobs", base_url=base_url, sandbox=BubblewrapSandbox())
+            grant = ExecutionGrant(
+                grant_id="g-doom", workspace_root=str(ws), ro_paths=(str(ws),), rw_paths=(),
+                allowed_tools=frozenset({"file"}), max_steps=12,
+            )
+            res = await KernelEngine(deps).run(
+                RunRequest(session_id="s-doom", lane_key="l-doom", prompt="Loop", grant=grant),
+            )
+            assert res.phase == RunPhase.FAILED
+            assert res.error_code == "DOOM_LOOP_HARD_STOP"
+            assert res.step_count == 6
+    finally:
+        await db.close()
+
+
+@NEEDS_BWRAP
+async def test_kernel_outer_task_cancel_cancels_inner_complete_cleanly(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    db = SqliteEngine(tmp_path / "verkt.db")
+    await db.migrate()
+
+    entered = asyncio.Event()
+    inner_cancelled = asyncio.Event()
+
+    class _CancellableModel:
+        def capabilities(self) -> CapabilityMatrix:
+            return CapabilityMatrix("slow", "slow-cancel", 32000, True, False, False, 0.0, 0.0, 0.0)
+
+        async def complete(
+            self,
+            *,
+            frozen_prefix: Sequence[dict[str, Any]],
+            timeline: Sequence[dict[str, Any]],
+            ephemeral_tail: Sequence[dict[str, Any]] = (),
+            tools: Sequence[dict[str, Any]],
+            purpose: Any,
+        ) -> tuple[dict[str, Any], LlmUsage]:
+            entered.set()
+            try:
+                await asyncio.sleep(10.0)
+            except asyncio.CancelledError:
+                inner_cancelled.set()
+                raise
+            return {"role": "assistant", "content": "unreachable"}, LlmUsage(1, 0, 0, 1, 0.0, 10)
+
+    try:
+        sb = BubblewrapSandbox()
+        base_deps = _build_deps(db=db, blobs_dir=tmp_path / "blobs", base_url="http://127.0.0.1:1/v1", sandbox=sb)
+        deps = KernelDeps(
+            model=_CancellableModel(),
+            pep=base_deps.pep,
+            sandbox=base_deps.sandbox,
+            leases=base_deps.leases,
+            intents=base_deps.intents,
+            ledger=base_deps.ledger,
+            audit=base_deps.audit,
+            sessions=base_deps.sessions,
+            tools=base_deps.tools,
+            context=base_deps.context,
+        )
+        grant = ExecutionGrant(
+            grant_id="g-outer-cancel",
+            workspace_root=str(ws),
+            ro_paths=(str(ws),),
+            rw_paths=(),
+            allowed_tools=frozenset({"file"}),
+        )
+        cancel_ev = asyncio.Event()
+        outer_task = asyncio.create_task(
+            KernelEngine(deps).run(
+                RunRequest(session_id="s-outer-cancel", lane_key="l-outer-cancel", prompt="Wait", grant=grant),
+                cancel_event=cancel_ev,
+            ),
+        )
+        await asyncio.wait_for(entered.wait(), timeout=2.0)
+        outer_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await outer_task
+
+        assert inner_cancelled.is_set(), "Inner ModelBackend.complete() coroutine leaked instead of being cancelled"
+        run_row = await _q_one(db, "SELECT phase, error_code FROM runs WHERE session_id='s-outer-cancel'")
+        assert run_row["phase"] == "CANCELLED" and run_row["error_code"] == "CANCELLED"
+        assert await _q_all(db, "SELECT * FROM lane_leases") == []
     finally:
         await db.close()

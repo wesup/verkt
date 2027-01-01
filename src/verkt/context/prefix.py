@@ -26,10 +26,19 @@ def require_str(name: str, val: object, *, non_empty: bool = False) -> str:
     return val
 
 
+def _char_units(c: str) -> int:
+    if not c.isascii():
+        return 3
+    return 1 if (c.isalnum() or c == " ") else 2
+
+
 def estimate_tokens(text: str) -> int:
-    """Fast deterministic token estimator (~4 chars/token, 0 for empty string)."""
+    """Fast deterministic O(N) token estimator (ASCII alnum/space=1, punct=2, non-ASCII=3)."""
     s = require_str("text", text)
-    return 0 if not s else max(1, (len(s) + 3) // 4)
+    if not s:
+        return 0
+    units = sum(_char_units(c) for c in s)
+    return max(1, (units + 3) // 4)
 
 
 def _truncate_pinned_memory(items: Sequence[str], max_pinned_tokens: int) -> str:
@@ -38,17 +47,27 @@ def _truncate_pinned_memory(items: Sequence[str], max_pinned_tokens: int) -> str
     cleaned = [s for item in items if (s := require_str("pinned_memory item", item).strip())]
     if not cleaned:
         return ""
-    max_chars, used = max_pinned_tokens * 4, 0
+    max_units, used = max_pinned_tokens * 4, 0
     parts: list[str] = []
     for entry in cleaned:
-        sep = 1 if parts else 0
-        if used + sep + len(entry) <= max_chars:
+        sep = 2 if parts else 0  # '\n' is 2 units
+        entry_units = sum(_char_units(c) for c in entry)
+        if used + sep + entry_units <= max_units:
             parts.append(entry)
-            used += sep + len(entry)
+            used += sep + entry_units
             continue
-        rem = max_chars - used - sep
-        if rem > 0 and (snippet := entry[:rem].rstrip()):
-            parts.append(snippet)
+        rem = max_units - used - sep
+        if rem > 0:
+            buf: list[str] = []
+            acc = 0
+            for c in entry:
+                u = _char_units(c)
+                if acc + u > rem:
+                    break
+                buf.append(c)
+                acc += u
+            if snippet := "".join(buf).rstrip():
+                parts.append(snippet)
         break
     return "\n".join(parts)
 

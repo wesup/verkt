@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import fnmatch
 import ipaddress
 import math
 import os
 import re
+import signal
 import socket
 import stat
 import tempfile
@@ -101,12 +103,22 @@ def _is_protected_unit(unit: str, extra_patterns: Sequence[str]) -> bool:
     return False
 
 
+async def _killpg_and_reap(proc: asyncio.subprocess.Process) -> None:
+    if proc.returncode is None:
+        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        with contextlib.suppress(ProcessLookupError):
+            proc.kill()
+    with contextlib.suppress(TimeoutError, asyncio.CancelledError, OSError):
+        await asyncio.wait_for(asyncio.shield(proc.wait()), timeout=2.0)
+
+
 async def _run_subproc(
     argv: list[str], *, cwd: str | None = None, timeout_sec: float = 30.0, max_bytes: int = _MAX_OUTPUT_BYTES,
 ) -> tuple[int, str]:
     try:
         proc = await asyncio.create_subprocess_exec(
-            *argv, cwd=cwd, env=_sanitized_env(),
+            *argv, cwd=cwd, env=_sanitized_env(), start_new_session=True,
             stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         )
     except FileNotFoundError:
@@ -116,9 +128,11 @@ async def _run_subproc(
     try:
         out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=timeout_sec)
     except TimeoutError:
-        proc.kill()
-        await proc.wait()
+        await _killpg_and_reap(proc)
         return 124, f"command timed out after {timeout_sec:.1f}s"
+    except asyncio.CancelledError:
+        await _killpg_and_reap(proc)
+        raise
     buf = out_b if not err_b else (out_b + b"\n[stderr]\n" + err_b if out_b else err_b)
     return (proc.returncode if proc.returncode is not None else 1), _redact(buf[:max_bytes].decode("utf-8", "replace"))
 

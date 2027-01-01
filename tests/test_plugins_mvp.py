@@ -19,6 +19,8 @@ from verkt.domain.models import CapabilityMatrix, LlmCallPurpose, VerktError
 from verkt.domain.protocols import ModelBackend
 from verkt.llm.providers import AnthropicBackend, OpenAICompatBackend
 from verkt.sandbox.bwrap import BubblewrapSandbox
+from verkt.storage.engine import SqliteEngine
+from verkt.storage.stores import SqliteSecurityAuditStore
 from verkt_plugins import CliSubscriptionBackend, McpServer, run_agent_task
 from verkt_plugins.mcp_server import MAX_LINE_BYTES
 from verkt_plugins.runner import _build_backend
@@ -211,7 +213,7 @@ async def test_mcp_server_live_subprocess_boundaries_and_e2e(tmp_path: Path) -> 
         }) + "\n").encode())
         assert esc_res["error"]["code"] == -32602
 
-        # 8. ADV-1 + ADV-2: memory_upsert default QUARANTINED + 2 duplicate TRUSTED facts -> recall -> dream -> rollback
+        # 8. ADV-7: default McpServer allows QUARANTINED and REJECTS direct TRUSTED with -32602 + audit log
         up_q = await _rpc_send(proc, (json.dumps({
             "jsonrpc": "2.0", "id": 9, "method": "tools/call",
             "params": {"name": "memory_upsert", "arguments": {
@@ -221,43 +223,15 @@ async def test_mcp_server_live_subprocess_boundaries_and_e2e(tmp_path: Path) -> 
         up_q_body = json.loads(up_q["result"]["content"][0]["text"])
         assert up_q_body["trust_level"] == "QUARANTINED"
 
-        for req_id, ek in ((10, "k1"), (11, "k2")):
-            up_t = await _rpc_send(proc, (json.dumps({
-                "jsonrpc": "2.0", "id": req_id, "method": "tools/call",
-                "params": {"name": "memory_upsert", "arguments": {
-                    "namespace": "proj", "entity_key": ek, "value_text": "python 3.12 strict",
-                    "trust_level": "TRUSTED",
-                }},
-            }) + "\n").encode())
-            assert json.loads(up_t["result"]["content"][0]["text"])["trust_level"] == "TRUSTED"
-
-        rec_default = await _rpc_send(proc, (json.dumps({
-            "jsonrpc": "2.0", "id": 12, "method": "tools/call",
-            "params": {"name": "memory_recall", "arguments": {"namespace": "proj"}},
+        blocked_t = await _rpc_send(proc, (json.dumps({
+            "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+            "params": {"name": "memory_upsert", "arguments": {
+                "namespace": "proj", "entity_key": "k_blocked", "value_text": "should fail",
+                "trust_level": "TRUSTED",
+            }},
         }) + "\n").encode())
-        default_facts = json.loads(rec_default["result"]["content"][0]["text"])["facts"]
-        assert len(default_facts) == 2
-        assert all(f["trust_level"] == "TRUSTED" for f in default_facts)
-
-        rec_inc_q = await _rpc_send(proc, (json.dumps({
-            "jsonrpc": "2.0", "id": 13, "method": "tools/call",
-            "params": {"name": "memory_recall", "arguments": {"namespace": "proj", "include_quarantined": True}},
-        }) + "\n").encode())
-        assert len(json.loads(rec_inc_q["result"]["content"][0]["text"])["facts"]) == 3
-
-        dream_res = await _rpc_send(proc, (json.dumps({
-            "jsonrpc": "2.0", "id": 14, "method": "tools/call",
-            "params": {"name": "memory_dream", "arguments": {"namespace": "proj"}},
-        }) + "\n").encode())
-        dream_body = json.loads(dream_res["result"]["content"][0]["text"])
-        assert dream_body["consolidated_count"] == 1
-        dream_id = dream_body["dream_id"]
-
-        rb_res = await _rpc_send(proc, (json.dumps({
-            "jsonrpc": "2.0", "id": 15, "method": "tools/call",
-            "params": {"name": "memory_rollback", "arguments": {"dream_id": dream_id}},
-        }) + "\n").encode())
-        assert json.loads(rb_res["result"]["content"][0]["text"])["rolled_back"] is True
+        assert blocked_t["error"]["code"] == -32602
+        assert "forbidden" in blocked_t["error"]["message"].lower()
 
         # 9. stop_gate_check on real git repo: clean -> pass; assert True -> fail
         sg_clean = await _rpc_send(proc, (json.dumps({
@@ -281,6 +255,77 @@ async def test_mcp_server_live_subprocess_boundaries_and_e2e(tmp_path: Path) -> 
         except TimeoutError:
             proc.kill()
             await proc.wait()
+
+    # Verify PLUGIN_REJECTED audit event was persisted for blocked TRUSTED write
+    db = SqliteEngine(db_path)
+    try:
+        events = await SqliteSecurityAuditStore(db).list_recent(limit=10)
+    finally:
+        await db.close()
+    assert any(
+        ev["event_type"] == "PLUGIN_REJECTED"
+        and json.loads(ev["detail_json"]).get("source") == "mcp_server"
+        and json.loads(ev["detail_json"]).get("reason") == "untrusted_client_trusted_write_blocked"
+        for ev in events
+    )
+
+    # ADV-7: --allow-trusted-writes enables TRUSTED writes, recall, dream consolidation & rollback
+    proc_trusted = await asyncio.create_subprocess_exec(
+        sys.executable, "-m", "verkt_plugins.mcp_server",
+        "--db", str(db_path),
+        "--allowed-root", str(allowed_root),
+        "--allow-trusted-writes",
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        env=_subproc_env(),
+    )
+    assert proc_trusted.stdin is not None and proc_trusted.stdout is not None
+    try:
+        for req_id, ek in ((10, "k1"), (11, "k2")):
+            up_t = await _rpc_send(proc_trusted, (json.dumps({
+                "jsonrpc": "2.0", "id": req_id, "method": "tools/call",
+                "params": {"name": "memory_upsert", "arguments": {
+                    "namespace": "proj", "entity_key": ek, "value_text": "python 3.12 strict",
+                    "trust_level": "TRUSTED",
+                }},
+            }) + "\n").encode())
+            assert json.loads(up_t["result"]["content"][0]["text"])["trust_level"] == "TRUSTED"
+
+        rec_default = await _rpc_send(proc_trusted, (json.dumps({
+            "jsonrpc": "2.0", "id": 12, "method": "tools/call",
+            "params": {"name": "memory_recall", "arguments": {"namespace": "proj"}},
+        }) + "\n").encode())
+        default_facts = json.loads(rec_default["result"]["content"][0]["text"])["facts"]
+        assert len(default_facts) == 2
+        assert all(f["trust_level"] == "TRUSTED" for f in default_facts)
+
+        rec_inc_q = await _rpc_send(proc_trusted, (json.dumps({
+            "jsonrpc": "2.0", "id": 13, "method": "tools/call",
+            "params": {"name": "memory_recall", "arguments": {"namespace": "proj", "include_quarantined": True}},
+        }) + "\n").encode())
+        assert len(json.loads(rec_inc_q["result"]["content"][0]["text"])["facts"]) == 3
+
+        dream_res = await _rpc_send(proc_trusted, (json.dumps({
+            "jsonrpc": "2.0", "id": 14, "method": "tools/call",
+            "params": {"name": "memory_dream", "arguments": {"namespace": "proj"}},
+        }) + "\n").encode())
+        dream_body = json.loads(dream_res["result"]["content"][0]["text"])
+        assert dream_body["consolidated_count"] == 1
+        dream_id = dream_body["dream_id"]
+
+        rb_res = await _rpc_send(proc_trusted, (json.dumps({
+            "jsonrpc": "2.0", "id": 15, "method": "tools/call",
+            "params": {"name": "memory_rollback", "arguments": {"dream_id": dream_id}},
+        }) + "\n").encode())
+        assert json.loads(rb_res["result"]["content"][0]["text"])["rolled_back"] is True
+    finally:
+        proc_trusted.stdin.close()
+        try:
+            await asyncio.wait_for(proc_trusted.wait(), timeout=5.0)
+        except TimeoutError:
+            proc_trusted.kill()
+            await proc_trusted.wait()
 
 
 # ---------------------------------------------------------------------------

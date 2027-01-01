@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
+import threading
 import uuid
 from dataclasses import dataclass, field
 from typing import Any
@@ -51,6 +53,9 @@ class RunState:
     final_output: str = ""
     timeline: list[dict[str, Any]] = field(default_factory=list[dict[str, Any]])
     ephemeral_tail: list[str] = field(default_factory=list[str])
+    cancel_event: asyncio.Event | None = None
+    thread_cancel: threading.Event | None = None
+    doom_hard_stopped: bool = False
 
 
 async def append_turn_msg(
@@ -153,11 +158,17 @@ async def dispatch_tool_call(
         )
 
     t0 = now_ms(deps)
+    sub_cb = _subcall if tool_name == "code_exec" else None
+    exec_fn = deps.tools.execute
+    use_cancel = st.thread_cancel is not None and "cancel_event" in inspect.signature(exec_fn).parameters
     try:
-        outcome = await deps.tools.execute(
-            intent, args_dict, grant=eff_grant, cwd=st.cwd,
-            dispatch_subcall=_subcall if tool_name == "code_exec" else None,
-        )
+        if use_cancel:
+            outcome = await exec_fn(
+                intent, args_dict, grant=eff_grant, cwd=st.cwd,
+                dispatch_subcall=sub_cb, cancel_event=st.thread_cancel,
+            )
+        else:
+            outcome = await exec_fn(intent, args_dict, grant=eff_grant, cwd=st.cwd, dispatch_subcall=sub_cb)
     except Exception as exc:
         err_text = f"[TOOL_EXEC_ERROR] {type(exc).__name__}: {exc}"
         unk = IsolationState.UNKNOWN
@@ -208,11 +219,14 @@ async def dispatch_tool_call(
         if doom.tripped:
             await audit_event(
                 deps, "DOOM_LOOP_TRIPPED",
-                {"tool_name": tool_name, "reason": doom.reason, "workspace_state_hash": ws_hash},
+                {"tool_name": tool_name, "reason": doom.reason, "workspace_state_hash": ws_hash,
+                 "hard_stop": doom.hard_stop},
                 run_id=st.run_id, session_id=st.req.session_id,
             )
             if doom.warning_message:
                 st.ephemeral_tail.append(doom.warning_message)
+            if doom.hard_stop:
+                st.doom_hard_stopped = True
     return {
         "ok": outcome.exit_code == 0, "exit_code": outcome.exit_code,
         "output": off.preview_text, "output_taint": outcome.output_taint.value,

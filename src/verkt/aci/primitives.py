@@ -6,17 +6,19 @@ import json
 import os
 import shutil
 import tempfile
+import threading
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from verkt.aci.schemas import CallPluginToolArgs, FileArgs, SearchArgs, ShellArgs, ToolSearchArgs
+from verkt.aci.schemas import ArtifactReadArgs, CallPluginToolArgs, FileArgs, SearchArgs, ShellArgs, ToolSearchArgs
 from verkt.domain import BoundaryFacts, ExecutionGrant, IsolationState, SandboxBackend, TaintLevel
 from verkt.domain.security import is_within_any, norm_path
 
 PluginInvoker = Callable[[str, str, dict[str, Any]], Awaitable[tuple[int, str]]]
+ArtifactReader = Callable[[str, int, int], Awaitable[tuple[int, str]]]
 
 _PY_SEARCH_SCRIPT = (
     "import fnmatch,os,re,sys\n"
@@ -81,14 +83,19 @@ class AciPrimitives:
 
     def __init__(
         self, sandbox: SandboxBackend, plugin_catalog: Sequence[dict[str, Any]] = (),
-        plugin_invoker: PluginInvoker | None = None,
+        plugin_invoker: PluginInvoker | None = None, artifact_reader: ArtifactReader | None = None,
     ) -> None:
-        self._sandbox, self._plugin_catalog, self._plugin_invoker = sandbox, tuple(plugin_catalog), plugin_invoker
+        self._sandbox, self._plugin_catalog = sandbox, tuple(plugin_catalog)
+        self._plugin_invoker, self._artifact_reader = plugin_invoker, artifact_reader
 
-    def execute_shell(self, args: ShellArgs, *, grant: ExecutionGrant, cwd: str, require_ro: bool) -> ToolExecResult:
+    def execute_shell(
+        self, args: ShellArgs, *, grant: ExecutionGrant, cwd: str, require_ro: bool,
+        cancel_event: threading.Event | None = None,
+    ) -> ToolExecResult:
         t0 = time.monotonic()
         code, out, err, facts = self._sandbox.run(
-            ["/bin/sh", "-c", args.cmd], grant=grant, cwd=cwd, require_ro=(require_ro or args.readonly)
+            ["/bin/sh", "-c", args.cmd], grant=grant, cwd=cwd, require_ro=(require_ro or args.readonly),
+            cancel_event=cancel_event,
         )
         return _res(code, _cap(out, err, grant.limits.max_output_bytes), facts, t0)
 
@@ -119,7 +126,9 @@ class AciPrimitives:
         _atomic_write(target, args.content)
         return _res(0, f"wrote {target.name}", facts, t0)
 
-    def execute_search(self, args: SearchArgs, *, grant: ExecutionGrant, cwd: str) -> ToolExecResult:
+    def execute_search(
+        self, args: SearchArgs, *, grant: ExecutionGrant, cwd: str, cancel_event: threading.Event | None = None,
+    ) -> ToolExecResult:
         t0, target = time.monotonic(), _resolve_checked(args.path, cwd, (*grant.ro_paths, *grant.rw_paths), "RO")
         rg_bin = shutil.which("rg")
         if rg_bin:
@@ -128,7 +137,9 @@ class AciPrimitives:
         else:
             py = shutil.which("python3") or "/usr/bin/python3"
             argv = [py, "-c", _PY_SEARCH_SCRIPT, args.pattern, str(target), args.glob or "", str(args.max_results)]
-        code, out, err, facts = self._sandbox.run(argv, grant=grant, cwd=cwd, require_ro=True)
+        code, out, err, facts = self._sandbox.run(
+            argv, grant=grant, cwd=cwd, require_ro=True, cancel_event=cancel_event,
+        )
         code = 0 if (rg_bin and code == 1 and not err) else code
         return _res(code, _cap(out, err, grant.limits.max_output_bytes), facts, t0)
 
@@ -146,4 +157,11 @@ class AciPrimitives:
         if self._plugin_invoker is None:
             return ToolExecResult(1, "plugin_invoker not configured", TaintLevel.UNTRUSTED_DATA, facts, 0)
         code, output = await self._plugin_invoker(args.plugin_id, args.tool_name, dict(args.args))
+        return _res(code, output, facts, t0, TaintLevel.UNTRUSTED_DATA)
+
+    async def execute_artifact_read(self, args: ArtifactReadArgs) -> ToolExecResult:
+        t0, facts = time.monotonic(), _host_facts("ro")
+        if self._artifact_reader is None:
+            return ToolExecResult(1, "artifact_reader not configured", TaintLevel.UNTRUSTED_DATA, facts, 0)
+        code, output = await self._artifact_reader(args.artifact_id, args.offset, args.limit)
         return _res(code, output, facts, t0, TaintLevel.UNTRUSTED_DATA)

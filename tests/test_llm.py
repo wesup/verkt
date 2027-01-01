@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
@@ -11,6 +12,7 @@ from typing import Any
 import pytest
 from pydantic import BaseModel
 
+from verkt.aci import core_tool_schemas
 from verkt.domain.models import CapabilityMatrix, LlmCallPurpose, VerktError
 from verkt.domain.protocols import ModelBackend
 from verkt.llm import (
@@ -385,3 +387,167 @@ async def test_openai_assistant_tool_calls_wire_format_and_omit_empty() -> None:
             {"id": "call_1", "type": "function", "function": {"name": "file", "arguments": '{"path": "a.py"}'}}
         ]
         assert sent_msgs[5]["tool_calls"] == [wire_tc]
+
+
+async def test_openai_wire_tools_wrapper_message_hygiene_and_dict_args() -> None:
+    async with _local_sse_server() as (base_url, recorded):
+        backend = OpenAICompatBackend(base_url=f"{base_url}/openai", api_key="sk-test", capability=_cap())
+        flat_tools = core_tool_schemas()
+        await backend.complete(
+            frozen_prefix=[{"role": "system", "content": "Core", "offload_artifact_id": "art_sys"}],
+            timeline=[
+                {"role": "user", "content": "read file", "offload_artifact_id": "art_u1"},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "offload_artifact_id": "art_a1",
+                    "tool_calls": [
+                        {"id": "c1", "name": "file", "arguments": {"path": "a.py"}},
+                        {"id": "c2", "type": "function", "function": {"name": "shell", "arguments": {"cmd": "ls"}}},
+                    ],
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "c1",
+                    "name": "file",
+                    "content": "ok",
+                    "offload_artifact_id": "art_t1",
+                },
+            ],
+            tools=flat_tools,
+            purpose=LlmCallPurpose.MAIN_LOOP,
+        )
+        body = recorded[0]["body"]
+        assert len(body["tools"]) == len(flat_tools)
+        for raw_t, wire_t in zip(flat_tools, body["tools"], strict=True):
+            assert wire_t["type"] == "function"
+            assert wire_t["function"]["name"] == raw_t["name"]
+            assert wire_t["function"]["description"] == raw_t["description"]
+            assert wire_t["function"]["parameters"] == raw_t["parameters"]
+        sent_msgs = body["messages"]
+        assert all("offload_artifact_id" not in m for m in sent_msgs)
+        assert sent_msgs[2]["tool_calls"] == [
+            {"id": "c1", "type": "function", "function": {"name": "file", "arguments": '{"path":"a.py"}'}},
+            {"id": "c2", "type": "function", "function": {"name": "shell", "arguments": '{"cmd":"ls"}'}},
+        ]
+        assert sent_msgs[3] == {"role": "tool", "content": "ok", "tool_call_id": "c1", "name": "file"}
+
+
+async def test_anthropic_merges_adjacent_tool_results_and_preserves_ephemeral_tail() -> None:
+    async with _local_sse_server() as (base_url, recorded):
+        cap = _cap("anthropic", "claude-sonnet-4")
+        backend = AnthropicBackend(base_url=f"{base_url}/anthropic", api_key="ant-key", capability=cap)
+        await backend.complete(
+            frozen_prefix=[{"role": "system", "content": "Sys"}],
+            timeline=[
+                {"role": "user", "content": "run two"},
+                {
+                    "role": "assistant",
+                    "content": "calling both",
+                    "tool_calls": [
+                        {"id": "t1", "name": "file", "arguments": '{"path": "a.py"}'},
+                        {"id": "t2", "type": "function", "function": {"name": "shell", "arguments": '{"cmd": "pwd"}'}},
+                    ],
+                },
+                {"role": "tool", "tool_call_id": "t1", "content": "file ok"},
+                {"role": "tool", "tool_call_id": "t2", "content": "shell ok"},
+            ],
+            ephemeral_tail=[{"role": "system", "content": "Budget 50%"}],
+            purpose=LlmCallPurpose.MAIN_LOOP,
+        )
+        sent_msgs = recorded[0]["body"]["messages"]
+        assert len(sent_msgs) == 4
+        assert sent_msgs[1]["content"] == [
+            {"type": "text", "text": "calling both"},
+            {"type": "tool_use", "id": "t1", "name": "file", "input": {"path": "a.py"}},
+            {"type": "tool_use", "id": "t2", "name": "shell", "input": {"cmd": "pwd"}},
+        ]
+        assert sent_msgs[2] == {
+            "role": "user",
+            "content": [
+                {"type": "tool_result", "tool_use_id": "t1", "content": "file ok"},
+                {"type": "tool_result", "tool_use_id": "t2", "content": "shell ok"},
+            ],
+        }
+        assert sent_msgs[3] == {"role": "user", "content": "[SYSTEM_NOTE] Budget 50%"}
+
+
+async def test_capability_router_failover_telemetry_and_concurrency() -> None:
+    async with _local_sse_server() as (base_url, _):
+        primary = OpenAICompatBackend(base_url=f"{base_url}/fail503", api_key="k", capability=_cap("p1", "m1"))
+        secondary = OpenAICompatBackend(base_url=f"{base_url}/fallback", api_key="k", capability=_cap("p2", "m2"))
+        router = CapabilityRouter([primary, secondary])
+        assert router.capabilities().provider_id == "p1"
+        await router.complete(frozen_prefix=[], timeline=[{"role": "user", "content": "hi"}])
+        assert (router.capabilities().provider_id, router.capabilities().model_id) == ("p2", "m2")
+
+        no_tools = OpenAICompatBackend(
+            base_url=f"{base_url}/notools", api_key="k", capability=_cap("pa", "ma", supports_tools=False)
+        )
+        with_tools = OpenAICompatBackend(base_url=f"{base_url}/openai", api_key="k", capability=_cap("pb", "mb"))
+        conc_router = CapabilityRouter([no_tools, with_tools])
+        tools = [{"type": "function", "function": {"name": "file", "parameters": {"type": "object"}}}]
+
+        async def run_task(use_tools: bool) -> tuple[str, str]:
+            await conc_router.complete(
+                frozen_prefix=[], timeline=[{"role": "user", "content": "hi"}], tools=tools if use_tools else ()
+            )
+            await asyncio.sleep(0)
+            cap = conc_router.capabilities()
+            return cap.provider_id, cap.model_id
+
+        res_a, res_b = await asyncio.gather(run_task(False), run_task(True))
+        assert res_a == ("pa", "ma")
+        assert res_b == ("pb", "mb")
+
+
+def test_sse_zero_arg_tool_call_normalizes_to_empty_json_object() -> None:
+    acc = SseAccumulator("openai")
+    tc0 = {"index": 0, "id": "c0", "function": {"name": "ping", "arguments": ""}}
+    tc1 = {"index": 1, "id": "c1", "function": {"name": "pong", "arguments": "   "}}
+    frame = {"choices": [{"delta": {"tool_calls": [tc0, tc1]}, "finish_reason": "tool_calls"}]}
+    acc.feed_line(f"data: {json.dumps(frame)}")
+    acc.feed_line("data: [DONE]")
+    msg, _ = acc.finalize()
+    assert msg["tool_calls"] == [
+        {"id": "c0", "name": "ping", "arguments": "{}"},
+        {"id": "c1", "name": "pong", "arguments": "{}"},
+    ]
+
+    a_acc = SseAccumulator("anthropic")
+    blk = {"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "t0", "name": "ping"}}
+    a_acc.feed_line(f"data: {json.dumps(blk)}")
+    a_acc.feed_line('data: {"type":"content_block_stop","index":0}')
+    a_acc.feed_line('data: {"type":"message_stop"}')
+    a_msg, _ = a_acc.finalize()
+    assert a_msg["tool_calls"] == [{"id": "t0", "name": "ping", "arguments": "{}"}]
+
+
+def test_repair_tool_args_tier3_allow_empty_adversarial_and_perf() -> None:
+    assert repair_tool_args('{"content": "ok", "tool_calls": []}}') == {"content": "ok", "tool_calls": []}
+    assert repair_tool_args('Sure, here you go:\n{"path": "a.py"}\nHope that helps!') == {"path": "a.py"}
+    prose_fenced = 'Here is the call:\n```json\n{"path": "a.py", "items": [1, 2,],}\n```\nDone!'
+    assert repair_tool_args(prose_fenced) == {"path": "a.py", "items": [1, 2]}
+
+    assert repair_tool_args("", allow_empty=True) == {}
+    assert repair_tool_args("   ", allow_empty=True) == {}
+    with pytest.raises(ToolArgsRepairError):
+        repair_tool_args("")
+
+    with pytest.raises(ToolArgsRepairError):
+        repair_tool_args('{"a": {"b": 1}, "a": 2}')
+    with pytest.raises(ToolArgsRepairError):
+        repair_tool_args('Here: {"a": {"b": 1}, "a": 2}')
+    with pytest.raises(ToolArgsRepairError):
+        repair_tool_args('{"a": 1} {"b": 2}')
+    with pytest.raises(ToolArgsRepairError):
+        repair_tool_args('[{"a": 1}]')
+    with pytest.raises(ToolArgsRepairError):
+        repair_tool_args('["x", {"a": 1}]')
+    with pytest.raises(ToolArgsRepairError):
+        repair_tool_args('```json\n[{"a": 1}]\n```')
+
+    t0 = time.perf_counter()
+    with pytest.raises(ToolArgsRepairError):
+        repair_tool_args("{" * 50_000)
+    assert (time.perf_counter() - t0) < 0.1

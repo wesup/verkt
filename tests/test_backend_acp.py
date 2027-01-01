@@ -9,6 +9,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -16,9 +17,10 @@ import pytest
 
 from verkt.domain.models import CapabilityMatrix, LlmCallPurpose, VerktError
 from verkt.domain.protocols import ModelBackend
+from verkt.llm.repair import ToolArgsRepairError
 from verkt.sandbox.bwrap import BubblewrapSandbox
 from verkt_plugins import AcpPersistentBackend, run_agent_task
-from verkt_plugins.backend_acp import VALID_EFFORTS, validate_effort
+from verkt_plugins.backend_acp import VALID_EFFORTS, _extract_usage, validate_effort
 from verkt_plugins.backend_cli import MAX_OUTPUT_BYTES, parse_cli_response
 from verkt_plugins.channel_telegram import TelegramChannelBot, TelegramConfig
 from verkt_plugins.runner import VALID_BACKENDS, _build_backend
@@ -106,6 +108,32 @@ for raw in sys.stdin:
             send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
             # Exit cleanly after serving turn 1 so turn 2 sees a dead process
             sys.exit(0)
+        elif mode == "stderr_burst_crash":
+            fake_sk = "sk-" + "proj-" + "abcdefghijklmnopqrstuvwxyz123456"
+            sys.stderr.write(("E" * 205000) + f"\nLEAK={fake_sk}\nTAIL_MARKER_END\n")
+            sys.stderr.flush()
+            sys.exit(1)
+        elif mode == "bad_json_once" and prompt_counter == 1:
+            upd = {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "NOT VALID JSON {{{{"}}
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": upd}})
+            send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+        elif mode == "prompt_driven":
+            ptext = params.get("prompt", [{}])[0].get("text", "")
+            if "SLEEP_FOREVER" in ptext:
+                time.sleep(30)
+            elif "SLEEP_SHORT" in ptext:
+                time.sleep(0.35)
+            reply = json.dumps({"content": f"driven-{pid}-{prompt_counter}", "tool_calls": []})
+            upd = {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": reply}}
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": upd}})
+            res = {"stopReason": "end_turn"}
+            if "USAGE_CAMEL" in ptext:
+                res["usage"] = {"inputTokens": 420, "outputTokens": 77, "cachedInputTokens": 120}
+            elif "USAGE_SNAKE" in ptext:
+                res["usage"] = {"input_tokens": 510, "output_tokens": 88, "cache_read_tokens": 200}
+            elif "USAGE_BOOL" in ptext:
+                res["usage"] = {"inputTokens": True, "outputTokens": False, "cachedInputTokens": True}
+            send({"jsonrpc": "2.0", "id": req_id, "result": res})
         else:
             # Emit a thought chunk (must be ignored) followed by valid JSON in two chunks
             t_upd = {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "thinking..."}}
@@ -590,3 +618,167 @@ async def test_telegram_config_and_shared_acp_backend_lifecycle(tmp_path: Path) 
     assert not home_dir.exists()
     await asyncio.sleep(0.05)
     assert not _pid_alive(pid)
+
+
+# ---------------------------------------------------------------------------
+# 6. ADV-6: Stderr Ring Buffer, Parse Failure Survival, Worker Pool & Usage
+# ---------------------------------------------------------------------------
+async def test_adv6_stderr_burst_no_hang_and_redacted_tail(tmp_path: Path) -> None:
+    script = _write_mock_acp(tmp_path)
+    log_path = tmp_path / "stderr_burst.jsonl"
+    fake_sk = "sk-" + "proj-" + "abcdefghijklmnopqrstuvwxyz123456"
+    async with AcpPersistentBackend(
+        str(script), acp_args=(str(log_path), "stderr_burst_crash"), timeout_sec=5.0,
+    ) as backend:
+        with pytest.raises(VerktError) as exc_info:
+            await backend.complete(
+                frozen_prefix=[{"role": "system", "content": "sys"}],
+                timeline=[{"role": "user", "content": "hi"}],
+                tools=[],
+                purpose=LlmCallPurpose.MAIN_LOOP,
+            )
+        err_msg = str(exc_info.value)
+        assert "TAIL_MARKER_END" in err_msg
+        assert fake_sk not in err_msg
+        assert "[REDACTED]" in err_msg
+        assert len(err_msg) < 1200
+
+
+async def test_adv6_parse_failure_keeps_warm_worker_pid_alive(tmp_path: Path) -> None:
+    script = _write_mock_acp(tmp_path)
+    log_path = tmp_path / "parse_survive.jsonl"
+    prefix = [{"role": "system", "content": "sys"}]
+    async with AcpPersistentBackend(
+        str(script), acp_args=(str(log_path), "bad_json_once"), timeout_sec=5.0, max_workers=1,
+    ) as backend:
+        with pytest.raises((ToolArgsRepairError, VerktError)):
+            await backend.complete(
+                frozen_prefix=prefix,
+                timeline=[{"role": "user", "content": "turn 1 bad json"}],
+                tools=[],
+                purpose=LlmCallPurpose.MAIN_LOOP,
+            )
+        ev1 = _read_log(log_path)
+        pid1 = ev1[0]["pid"]
+        assert _pid_alive(pid1)
+
+        msg2, u2 = await backend.complete(
+            frozen_prefix=prefix,
+            timeline=[{"role": "user", "content": "turn 2 ok"}],
+            tools=[],
+            purpose=LlmCallPurpose.MAIN_LOOP,
+        )
+        assert msg2["content"].startswith(f"reply-{pid1}-2")
+        assert u2.cached_input_tokens == 0
+        ev2 = _read_log(log_path)
+        assert len([e for e in ev2 if e["method"] == "initialize"]) == 1
+        assert {e["pid"] for e in ev2} == {pid1}
+
+
+async def test_adv6_concurrent_worker_pool_isolation_and_real_usage(tmp_path: Path) -> None:
+    script = _write_mock_acp(tmp_path)
+    log_path = tmp_path / "pool.jsonl"
+
+    # Reject invalid max_workers
+    for bad_w in (True, False, 0, -2):
+        with pytest.raises(ValueError):
+            AcpPersistentBackend(str(script), max_workers=bad_w)  # type: ignore[arg-type]
+
+    async with AcpPersistentBackend(
+        str(script), acp_args=(str(log_path), "prompt_driven"), timeout_sec=5.0, max_workers=2,
+    ) as backend:
+        # 1. Two concurrent calls overlap in wall time (< 1.5x single 0.35s latency)
+        t0 = time.monotonic()
+        (m_a, _), (m_b, _) = await asyncio.gather(
+            backend.complete(
+                frozen_prefix=[{"role": "system", "content": "topic-A"}],
+                timeline=[{"role": "user", "content": "SLEEP_SHORT"}],
+                tools=[],
+                purpose=LlmCallPurpose.MAIN_LOOP,
+            ),
+            backend.complete(
+                frozen_prefix=[{"role": "system", "content": "topic-B"}],
+                timeline=[{"role": "user", "content": "SLEEP_SHORT"}],
+                tools=[],
+                purpose=LlmCallPurpose.MAIN_LOOP,
+            ),
+        )
+        elapsed = time.monotonic() - t0
+        assert elapsed < 0.65, f"Expected parallel execution (<0.65s), took {elapsed:.3f}s"
+        pid_a = int(m_a["content"].split("-")[1])
+        pid_b = int(m_b["content"].split("-")[1])
+        assert pid_a != pid_b
+        assert _pid_alive(pid_a) and _pid_alive(pid_b)
+
+        # 2. Cancelling Topic A tears down ONLY Topic A's worker; Topic B stays warm with KV-cache!
+        cancel_a = asyncio.Event()
+        task_a = asyncio.create_task(
+            backend.complete(
+                frozen_prefix=[{"role": "system", "content": "topic-A"}],
+                timeline=[{"role": "user", "content": "SLEEP_SHORT"}, {"role": "user", "content": "SLEEP_FOREVER"}],
+                tools=[],
+                purpose=LlmCallPurpose.MAIN_LOOP,
+                cancel_event=cancel_a,
+            ),
+        )
+        await asyncio.sleep(0.1)
+        cancel_a.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task_a
+        await asyncio.sleep(0.05)
+        assert not _pid_alive(pid_a)
+        assert _pid_alive(pid_b)
+
+        # Topic B next turn hits warm worker pid_b with cached_input_tokens > 0
+        m_b2, u_b2 = await backend.complete(
+            frozen_prefix=[{"role": "system", "content": "topic-B"}],
+            timeline=[{"role": "user", "content": "SLEEP_SHORT"}, {"role": "user", "content": "turn2"}],
+            tools=[],
+            purpose=LlmCallPurpose.MAIN_LOOP,
+        )
+        assert int(m_b2["content"].split("-")[1]) == pid_b
+        assert u_b2.cached_input_tokens > 0
+
+        # 3. Real token usage extraction (camelCase, snake_case, and bool rejection fallback)
+        _, u_camel = await backend.complete(
+            frozen_prefix=[{"role": "system", "content": "usage-test"}],
+            timeline=[{"role": "user", "content": "USAGE_CAMEL"}],
+            tools=[],
+            purpose=LlmCallPurpose.MAIN_LOOP,
+        )
+        assert u_camel.input_tokens == 420
+        assert u_camel.output_tokens == 77
+        assert u_camel.cached_input_tokens == 120
+
+        _, u_snake = await backend.complete(
+            frozen_prefix=[{"role": "system", "content": "usage-test"}],
+            timeline=[{"role": "user", "content": "USAGE_CAMEL"}, {"role": "user", "content": "USAGE_SNAKE"}],
+            tools=[],
+            purpose=LlmCallPurpose.MAIN_LOOP,
+        )
+        assert u_snake.input_tokens == 510
+        assert u_snake.output_tokens == 88
+        assert u_snake.cached_input_tokens == 200
+
+        _, u_bool = await backend.complete(
+            frozen_prefix=[{"role": "system", "content": "usage-bool"}],
+            timeline=[{"role": "user", "content": "USAGE_BOOL"}],
+            tools=[],
+            purpose=LlmCallPurpose.MAIN_LOOP,
+        )
+        assert u_bool.input_tokens > 1
+        assert u_bool.output_tokens > 1
+        assert u_bool.cached_input_tokens == 0
+
+
+def test_extract_usage_preserves_explicit_zero_cached_tokens() -> None:
+    in_tok, cached_tok, write_tok, out_tok = _extract_usage(
+        {"usage": {"inputTokens": 500, "cachedInputTokens": 0, "outputTokens": 50}},
+        est_in=999,
+        est_cached=300,
+        est_out=99,
+    )
+    assert in_tok == 500
+    assert cached_tok == 0
+    assert write_tok == 0
+    assert out_tok == 50

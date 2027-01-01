@@ -72,9 +72,16 @@ class CallPluginToolArgs(_StrictArgs):
     args: dict[str, Any] = Field(default_factory=dict)
 
 
+class ArtifactReadArgs(_StrictArgs):
+    artifact_id: NonEmptyStr
+    offset: StrictInt = Field(default=0, ge=0)
+    limit: StrictInt = Field(default=8000, ge=1, le=32_000)
+
+
 _ARG_MODELS: dict[str, type[_StrictArgs]] = {
     "shell": ShellArgs, "file": FileArgs, "search": SearchArgs,
     "code_exec": CodeExecArgs, "tool_search": ToolSearchArgs, "call_plugin_tool": CallPluginToolArgs,
+    "artifact_read": ArtifactReadArgs,
 }
 
 
@@ -101,11 +108,14 @@ _CORE_SCHEMAS: tuple[dict[str, Any], ...] = (
     _schema("call_plugin_tool", "Invoke an external plugin tool (untrusted output).",
             {"plugin_id": {"type": "string"}, "tool_name": {"type": "string"}, "args": {"type": "object"}},
             ["plugin_id", "tool_name"]),
+    _schema("artifact_read", "Read slice of offloaded artifact.",
+            {"artifact_id": {"type": "string"}, "offset": {"type": "integer", "default": 0},
+             "limit": {"type": "integer", "default": 8000}}, ["artifact_id"]),
 )
 
 
 def core_tool_schemas() -> list[dict[str, Any]]:
-    """Return deterministic copy of the 6 static core tool JSON schemas."""
+    """Return deterministic copy of the 7 static core tool JSON schemas."""
     return json.loads(json.dumps(_CORE_SCHEMAS, sort_keys=True, separators=(",", ":")))
 
 
@@ -131,7 +141,7 @@ def classify_tool_call(
         return (RiskTier.RO if parsed.readonly else RiskTier.RW_WORKTREE), ()
     if isinstance(parsed, SearchArgs):
         return RiskTier.RO, (_resolve_target(parsed.path, workspace_root),)
-    if isinstance(parsed, (CodeExecArgs, ToolSearchArgs)):
+    if isinstance(parsed, (CodeExecArgs, ToolSearchArgs, ArtifactReadArgs)):
         return RiskTier.RO, ()
     assert isinstance(parsed, CallPluginToolArgs)
     for item in plugin_catalog:

@@ -15,21 +15,10 @@ from verkt.kernel.ports import (
     ToolExecOutcome,
     ToolExecutionPort,
 )
-from verkt.kernel.recovery import ORPHAN_CONTENT, RecoveryReport, recover_orphaned_intents
+from verkt.kernel.recovery import ORPHAN_CONTENT, RecoveryReport, recover_all_orphaned_runs, recover_orphaned_intents
 
 __all__ = [
-    "ContextCompactionOutcome",
-    "ContextDoomOutcome",
-    "ContextOffloadOutcome",
-    "ContextPort",
-    "KernelDeps",
-    "KernelEngine",
-    "ORPHAN_CONTENT",
-    "RecoveryReport",
-    "RunRequest",
-    "RunResult",
-    "RunSessionStore",
-    "ToolExecOutcome",
-    "ToolExecutionPort",
-    "recover_orphaned_intents",
+    "ContextCompactionOutcome", "ContextDoomOutcome", "ContextOffloadOutcome", "ContextPort", "KernelDeps",
+    "KernelEngine", "ORPHAN_CONTENT", "RecoveryReport", "RunRequest", "RunResult", "RunSessionStore",
+    "ToolExecOutcome", "ToolExecutionPort", "recover_all_orphaned_runs", "recover_orphaned_intents",
 ]

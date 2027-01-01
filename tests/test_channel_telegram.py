@@ -439,3 +439,172 @@ async def test_live_text_message_runs_kernel_and_redacts_token_and_chunks(tmp_pa
         assert re.search(r"⚡ Verkt · \d+\.\d+s · \d+ tok · bwrap RO · gate ✓", msgs[-1]["text"])
     finally:
         srv.close()
+
+
+async def test_telegram_restart_persistence_and_fail_closed_ws_reload(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    sub_ws = tmp_path / "sub_ws"
+    ws.mkdir()
+    sub_ws.mkdir()
+    state_dir = tmp_path / "state"
+    token = "777888:PERSIST_TOKEN_XYZ"
+    srv = _LocalTelegramServer(token)
+    try:
+        cfg = TelegramConfig(
+            bot_token=token,
+            allowed_user_ids=frozenset({1001}),
+            workspace=ws,
+            state_dir=state_dir,
+            api_base=srv.base_url,
+            poll_timeout_sec=1,
+            allow_network=True,
+        )
+        skey = (5555, 12)
+        async with TelegramChannelBot(cfg) as bot1:
+            srv.pending_updates.extend([
+                _mk_update(100, user_id=1001, chat_id=5555, text=f"/cd {sub_ws}", thread_id=12),
+                _mk_update(101, user_id=1001, chat_id=5555, text="/ro", thread_id=12),
+                _mk_update(102, user_id=1001, chat_id=5555, text="/net off", thread_id=12),
+            ])
+            assert await bot1.poll_once() == 3
+            assert bot1._offset == 103
+            sid_before_reset = await bot1._ensure_session_id(skey)
+            assert sid_before_reset.startswith("tg-")
+
+        # Restart Bot 2 on same state_dir -> offset, session_id, ws, ro, net must persist
+        async with TelegramChannelBot(cfg) as bot2:
+            assert bot2._offset == 103
+            assert bot2._session_ids[skey] == sid_before_reset
+            assert bot2._active_ws(skey) == sub_ws.resolve()
+            assert bot2._is_readonly(skey) is True
+            assert bot2._net_on(skey) is False
+
+            # /reset rotates session_id and persists it
+            await bot2.handle_update(_mk_update(103, user_id=1001, chat_id=5555, text="/reset", thread_id=12))
+            sid_after_reset = bot2._session_ids[skey]
+            assert sid_after_reset != sid_before_reset
+
+        # Tamper ws_override in DB to forbidden path (/etc) -> Bot 3 must reject fail-closed & audit
+        db = SqliteEngine(state_dir / "verkt.db")
+        try:
+            await db.run_write(
+                lambda c: c.execute(
+                    "UPDATE tg_channel_state SET ws_override=? WHERE chat_id=? AND thread_id=?",
+                    ("/etc", 5555, 12),
+                ),
+            )
+        finally:
+            await db.close()
+
+        async with TelegramChannelBot(cfg) as bot3:
+            assert bot3._session_ids[skey] == sid_after_reset
+            assert bot3._active_ws(skey) == ws.resolve()
+            assert skey not in bot3._ws_override
+            events = await SqliteSecurityAuditStore(bot3._db).list_recent(limit=10)
+            assert any(
+                ev["event_type"] == "PLUGIN_REJECTED"
+                and json.loads(ev["detail_json"]).get("reason") == "invalid_persisted_ws_override"
+                for ev in events
+            )
+    finally:
+        srv.close()
+
+
+@NEEDS_BWRAP
+async def test_run_agent_task_reuses_passed_db_and_session_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from verkt_plugins import runner as runner_mod
+
+    ws = tmp_path / "repo"
+    _init_git_repo(ws, {"a.txt": "hello\n"})
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    fake_cli = _write_exec_script(
+        tmp_path / "fake_cli_db.py",
+        "import json, sys\nsys.stdin.read()\n"
+        "sys.stdout.write(json.dumps({'content': 'done', 'tool_calls': []}) + '\\n')\n",
+    )
+
+    db = SqliteEngine(state_dir / "verkt.db")
+    try:
+        await db.migrate()
+        init_calls = 0
+        orig_cls = runner_mod.SqliteEngine
+
+        class _CountingEngine(orig_cls):
+            def __init__(self, db_path: str | Path) -> None:
+                nonlocal init_calls
+                init_calls += 1
+                super().__init__(db_path)
+
+        monkeypatch.setattr(runner_mod, "SqliteEngine", _CountingEngine)
+        res = await runner_mod.run_agent_task(
+            workspace=ws,
+            state_dir=state_dir,
+            prompt="hello",
+            backend="cli-custom",
+            cli_bin=str(fake_cli),
+            readonly=True,
+            stop_gate=False,
+            timeout_sec=15.0,
+            db=db,
+            session_id="tg-persisted-session-1",
+        )
+        assert res["status"] == "COMPLETED"
+        assert init_calls == 0, "run_agent_task must reuse caller-provided SqliteEngine"
+        # Passed db must remain open and contain the persisted session_id
+        row = await db.run_read(
+            lambda c: c.execute(
+                "SELECT session_id, lane_key FROM sessions WHERE session_id=?", ("tg-persisted-session-1",),
+            ).fetchone(),
+        )
+        assert row is not None and row["session_id"] == "tg-persisted-session-1"
+        assert row["lane_key"] == f"cli:{ws.resolve()}"
+    finally:
+        await db.close()
+
+
+@NEEDS_BWRAP
+async def test_telegram_lane_key_persists_across_cd_and_runner_override(tmp_path: Path) -> None:
+    ws1 = tmp_path / "ws1"
+    ws2 = tmp_path / "ws2"
+    _init_git_repo(ws1, {"a.txt": "1\n"})
+    _init_git_repo(ws2, {"b.txt": "2\n"})
+    state_dir = tmp_path / "state"
+    token = "444555:LANE_KEY_TOKEN_ABC"
+    fake_cli = _write_exec_script(
+        tmp_path / "fake_cli_lane.py",
+        "import json, sys\nsys.stdin.read()\n"
+        "sys.stdout.write(json.dumps({'content': 'ok', 'tool_calls': []}) + '\\n')\n",
+    )
+    srv = _LocalTelegramServer(token)
+    try:
+        cfg = TelegramConfig(
+            bot_token=token,
+            allowed_user_ids=frozenset({1001}),
+            workspace=ws1,
+            state_dir=state_dir,
+            backend="cli-custom",
+            cli_bin=str(fake_cli),
+            readonly=True,
+            stop_gate=False,
+            timeout_sec=15.0,
+            api_base=srv.base_url,
+            poll_timeout_sec=1,
+        )
+        async with TelegramChannelBot(cfg) as bot:
+            await bot.handle_update(_mk_update(1, user_id=1001, chat_id=7001, text="first", thread_id=9))
+            await bot.handle_update(_mk_update(2, user_id=1001, chat_id=7001, text=f"/cd {ws2}", thread_id=9))
+            await bot.handle_update(_mk_update(3, user_id=1001, chat_id=7001, text="second", thread_id=9))
+
+            sid = bot._session_ids[(7001, 9)]
+            row = await bot._db.run_read(
+                lambda c: c.execute(
+                    "SELECT lane_key FROM sessions WHERE session_id=?", (sid,),
+                ).fetchone(),
+            )
+            assert row is not None
+            assert row["lane_key"] == "tg:7001:9"
+    finally:
+        srv.close()

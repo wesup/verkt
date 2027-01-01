@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import stat
 import sys
@@ -12,7 +13,7 @@ import pytest
 
 from verkt.aci.schemas import classify_tool_call
 from verkt.domain.models import RiskTier
-from verkt_plugins.host_ops import _web_fetch, build_host_ops_plugin, is_denied_host_path
+from verkt_plugins.host_ops import _run_subproc, _web_fetch, build_host_ops_plugin, is_denied_host_path
 
 
 # ---------------------------------------------------------------------------
@@ -225,3 +226,56 @@ async def test_live_host_ops_tools_work_and_redact_secrets(
     )
     assert rc_ex == 0
     assert "V=MISSING T=MISSING" in out_ex
+
+
+def _is_pid_dead(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    stat_p = Path(f"/proc/{pid}/stat")
+    if stat_p.exists():
+        raw = stat_p.read_text(encoding="utf-8", errors="replace")
+        rparen = raw.rfind(")")
+        if rparen != -1 and raw[rparen + 2 : rparen + 3] == "Z":
+            return True
+    return False
+
+
+# ---------------------------------------------------------------------------
+# ADV-3: _run_subproc kills entire process group on timeout and cancellation
+# ---------------------------------------------------------------------------
+async def test_adv3_run_subproc_kills_process_group_on_timeout_and_cancel(tmp_path: Path) -> None:
+    # 1. Timeout kills both parent sh and spawned sleep child in the same process group
+    pid_file_to = tmp_path / "child_to.pid"
+    rc_to, out_to = await _run_subproc(
+        ["sh", "-c", f"sleep 30 & echo $! > {str(pid_file_to)!r}; wait"],
+        timeout_sec=0.35,
+    )
+    assert rc_to == 124
+    assert "timed out" in out_to.lower()
+    await asyncio.sleep(0.05)
+    child_pid_to = int(pid_file_to.read_text(encoding="utf-8").strip())
+    assert _is_pid_dead(child_pid_to)
+
+    # 2. asyncio.CancelledError kills entire process group and re-raises CancelledError
+    pid_file_cancel = tmp_path / "child_cancel.pid"
+    task = asyncio.create_task(
+        _run_subproc(
+            ["sh", "-c", f"sleep 30 & echo $! > {str(pid_file_cancel)!r}; wait"],
+            timeout_sec=30.0,
+        ),
+    )
+    for _ in range(50):
+        if pid_file_cancel.exists() and pid_file_cancel.read_text(encoding="utf-8").strip():
+            break
+        await asyncio.sleep(0.02)
+    assert pid_file_cancel.exists()
+    child_pid_cancel = int(pid_file_cancel.read_text(encoding="utf-8").strip())
+    pgid_cancel = os.getpgid(child_pid_cancel)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await asyncio.sleep(0.05)
+    assert _is_pid_dead(child_pid_cancel)
+    assert _is_pid_dead(pgid_cancel)

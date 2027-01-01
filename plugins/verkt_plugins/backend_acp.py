@@ -1,4 +1,4 @@
-"""Persistent isolated ACP stdio JSON-RPC ModelBackend with effort routing and KV-cache reuse."""
+"""Persistent isolated ACP stdio JSON-RPC ModelBackend with worker pool, effort routing, and KV-cache reuse."""
 
 from __future__ import annotations
 
@@ -13,9 +13,9 @@ import signal
 import stat
 import tempfile
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -28,6 +28,7 @@ from verkt.domain.models import (
     require_pos_finite_float,
     require_pos_int,
 )
+from verkt.security.sanitizer import clean_cut_redact
 from verkt_plugins.backend_cli import JSON_CONTRACT_PROMPT, MAX_OUTPUT_BYTES, parse_cli_response
 
 EffortLevel = Literal["low", "medium", "high"]
@@ -35,6 +36,8 @@ VALID_EFFORTS: frozenset[str] = frozenset({"low", "medium", "high"})
 
 _ENV_ALLOWLIST: tuple[str, ...] = ("PATH", "LANG", "LC_ALL", "TERM")
 _MODEL_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}")
+_STDERR_MAX_BYTES = 16 * 1024
+_STDERR_TAIL_CHARS = 512
 _SessionKey = tuple[str, str, str, str]
 _STRICT_SETTINGS: dict[str, Any] = {
     "tools": {"exclude": ["*"], "core": []},
@@ -99,6 +102,50 @@ def _default_effort_map(effort: EffortLevel) -> dict[LlmCallPurpose, EffortLevel
     }
 
 
+def _opt_nonneg_int(mapping: Mapping[str, Any], *keys: str) -> int | None:
+    for k in keys:
+        if k in mapping:
+            val = mapping[k]
+            if type(val) is int and val >= 0:
+                return val
+    return None
+
+
+def _extract_usage(
+    result: object,
+    *,
+    est_in: int,
+    est_cached: int,
+    est_out: int,
+) -> tuple[int, int, int, int]:
+    usage_obj: object = cast(dict[str, Any], result).get("usage") if isinstance(result, dict) else None
+    if not isinstance(usage_obj, dict):
+        return est_in, est_cached, 0, est_out
+    u = cast(dict[str, Any], usage_obj)
+    real_in = _opt_nonneg_int(u, "inputTokens", "input_tokens", "promptTokens", "prompt_tokens")
+    real_out = _opt_nonneg_int(u, "outputTokens", "output_tokens", "completionTokens", "completion_tokens")
+    real_cached = _opt_nonneg_int(
+        u,
+        "cachedInputTokens",
+        "cacheReadInputTokens",
+        "cached_input_tokens",
+        "cache_read_tokens",
+        "cache_read_input_tokens",
+    )
+    real_write = _opt_nonneg_int(
+        u,
+        "cacheWriteTokens",
+        "cacheCreationInputTokens",
+        "cache_write_tokens",
+        "cache_creation_input_tokens",
+    )
+    in_tok = real_in if (real_in is not None and real_in > 0) else est_in
+    cached_tok = real_cached if real_cached is not None else est_cached
+    write_tok = real_write if real_write is not None else 0
+    out_tok = real_out if (real_out is not None and real_out > 0) else est_out
+    return in_tok, cached_tok, write_tok, out_tok
+
+
 @dataclass(slots=True)
 class _AcpSession:
     session_id: str
@@ -107,12 +154,34 @@ class _AcpSession:
     sent_timeline_tokens: list[int]
 
 
+def _new_sessions() -> OrderedDict[_SessionKey, _AcpSession]:
+    return OrderedDict()
+
+
+def _new_stderr_buf() -> deque[bytes]:
+    return deque()
+
+
+@dataclass(slots=True)
+class _AcpWorker:
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    proc: asyncio.subprocess.Process | None = None
+    home_dir: Path | None = None
+    work_dir: Path | None = None
+    next_rpc_id: int = 0
+    sessions: OrderedDict[_SessionKey, _AcpSession] = field(default_factory=_new_sessions)
+    stderr_buf: deque[bytes] = field(default_factory=_new_stderr_buf)
+    stderr_bytes: int = 0
+    stderr_task: asyncio.Task[None] | None = None
+    busy: bool = False
+
+
 class _TransportClosedError(VerktError):
     """Internal signal for EOF/broken-pipe on a warm ACP subprocess."""
 
 
 class AcpPersistentBackend:
-    """Implements verkt.domain.protocols.ModelBackend over a persistent isolated ACP stdio process."""
+    """Implements verkt.domain.protocols.ModelBackend over a bounded pool of isolated ACP stdio workers."""
 
     def __init__(
         self,
@@ -126,6 +195,7 @@ class AcpPersistentBackend:
         timeout_sec: float = 90.0,
         max_context_tokens: int = 128_000,
         max_sessions: int = 6,
+        max_workers: int = 4,
     ) -> None:
         self._acp_bin = _resolve_acp_bin(acp_bin)
         if model is not None and (not isinstance(cast(object, model), str) or _MODEL_ID_RE.fullmatch(model) is None):
@@ -149,19 +219,16 @@ class AcpPersistentBackend:
         require_pos_finite_float("timeout_sec", timeout_sec)
         require_pos_int("max_context_tokens", max_context_tokens)
         require_pos_int("max_sessions", max_sessions)
-        self._timeout_sec, self._max_sessions = float(timeout_sec), max_sessions
+        require_pos_int("max_workers", max_workers)
+        self._timeout_sec, self._max_sessions, self._max_workers = float(timeout_sec), max_sessions, max_workers
         self._cap = CapabilityMatrix(
             provider_id="acp-agy", model_id=self._model or "acp-agy",
             max_context_tokens=max_context_tokens, supports_tools=True,
             supports_prompt_cache=True, supports_strict_json=True,
             input_usd_per_1m=0.0, cached_input_usd_per_1m=0.0, output_usd_per_1m=0.0,
         )
-        self._lock = asyncio.Lock()
-        self._proc: asyncio.subprocess.Process | None = None
-        self._home_dir: Path | None = None
-        self._work_dir: Path | None = None
-        self._next_rpc_id = 0
-        self._sessions: OrderedDict[_SessionKey, _AcpSession] = OrderedDict()
+        self._pool_cond = asyncio.Condition()
+        self._workers: list[_AcpWorker] = []
 
     def capabilities(self) -> CapabilityMatrix:
         return self._cap
@@ -178,8 +245,16 @@ class AcpPersistentBackend:
         await self.close()
 
     async def close(self) -> None:
-        async with self._lock:
-            await self._teardown_locked()
+        async with self._pool_cond:
+            workers = list(self._workers)
+            self._workers.clear()
+            self._pool_cond.notify_all()
+        for w in workers:
+            async with w.lock:
+                await self._teardown_worker_locked(w)
+
+    async def aclose(self) -> None:
+        await self.close()
 
     def _prepare_home(self) -> tuple[Path, Path]:
         home = Path(tempfile.mkdtemp(prefix="verkt-acp-home-"))
@@ -220,10 +295,43 @@ class AcpPersistentBackend:
         )
         return env
 
-    async def _teardown_locked(self) -> None:
-        self._sessions.clear()
-        proc, self._proc = self._proc, None
-        home, self._home_dir, self._work_dir = self._home_dir, None, None
+    async def _drain_stderr(self, worker: _AcpWorker, stream: asyncio.StreamReader | None) -> None:
+        if stream is None:
+            return
+        try:
+            while chunk := await stream.read(4096):
+                if len(chunk) > _STDERR_MAX_BYTES:
+                    chunk = chunk[-_STDERR_MAX_BYTES:]
+                worker.stderr_buf.append(chunk)
+                worker.stderr_bytes += len(chunk)
+                while worker.stderr_bytes > _STDERR_MAX_BYTES and worker.stderr_buf:
+                    dropped = worker.stderr_buf.popleft()
+                    worker.stderr_bytes -= len(dropped)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return
+
+    def _stderr_tail(self, worker: _AcpWorker) -> str:
+        raw = b"".join(worker.stderr_buf).decode("utf-8", errors="replace").strip()
+        if not raw:
+            return ""
+        redacted = clean_cut_redact(raw)[0]
+        return redacted[-_STDERR_TAIL_CHARS:]
+
+    async def _flush_stderr_briefly(self, worker: _AcpWorker) -> None:
+        task = worker.stderr_task
+        if task is not None and not task.done():
+            with contextlib.suppress(TimeoutError, asyncio.CancelledError, Exception):
+                await asyncio.wait_for(asyncio.shield(task), timeout=0.1)
+
+    async def _teardown_worker_locked(self, worker: _AcpWorker) -> None:
+        worker.sessions.clear()
+        proc, worker.proc = worker.proc, None
+        home, worker.home_dir, worker.work_dir = worker.home_dir, None, None
+        stderr_task, worker.stderr_task = worker.stderr_task, None
+        worker.stderr_buf.clear()
+        worker.stderr_bytes = 0
         cancelled: asyncio.CancelledError | None = None
         try:
             if proc is not None:
@@ -251,25 +359,32 @@ class AcpPersistentBackend:
                             pass
                         except asyncio.CancelledError as exc:
                             cancelled = exc
+            if stderr_task is not None:
+                if not stderr_task.done():
+                    stderr_task.cancel()
+                with contextlib.suppress(TimeoutError, asyncio.CancelledError, Exception):
+                    await asyncio.wait_for(stderr_task, timeout=0.5)
         finally:
             if home is not None:
                 shutil.rmtree(home, ignore_errors=True)
         if cancelled is not None:
             raise cancelled
 
-    async def _ensure_started_locked(self, deadline: float) -> bool:
-        if self._proc is not None and self._proc.returncode is None:
+    async def _ensure_started_locked(self, worker: _AcpWorker, deadline: float) -> bool:
+        if worker.proc is not None and worker.proc.returncode is None:
             return True
-        if self._proc is not None or self._home_dir is not None:
-            await self._teardown_locked()
+        if worker.proc is not None or worker.home_dir is not None or worker.stderr_task is not None:
+            await self._teardown_worker_locked(worker)
         home, work_dir = self._prepare_home()
-        self._home_dir, self._work_dir = home, work_dir
-        self._proc = await asyncio.create_subprocess_exec(
+        worker.home_dir, worker.work_dir = home, work_dir
+        worker.proc = await asyncio.create_subprocess_exec(
             self._acp_bin, *self._acp_args,
-            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
             cwd=str(work_dir), env=self._build_env(home), start_new_session=True, limit=MAX_OUTPUT_BYTES + 1,
         )
+        worker.stderr_task = asyncio.create_task(self._drain_stderr(worker, worker.proc.stderr))
         await self._rpc_call_locked(
+            worker,
             "initialize",
             {"protocolVersion": 1, "clientCapabilities": {}, "clientInfo": {"name": "verkt", "version": "0.1.0"}},
             deadline=deadline,
@@ -282,31 +397,43 @@ class AcpPersistentBackend:
             raise TimeoutError("ACP request timed out")
         return rem
 
-    async def _send_rpc_locked(self, method: str, params: dict[str, Any]) -> int:
-        if self._proc is None or self._proc.stdin is None or self._proc.returncode is not None:
-            raise _TransportClosedError("ACP subprocess stdin unavailable")
-        self._next_rpc_id += 1
-        req_id = self._next_rpc_id
+    async def _send_rpc_locked(self, worker: _AcpWorker, method: str, params: dict[str, Any]) -> int:
+        if worker.proc is None or worker.proc.stdin is None or worker.proc.returncode is not None:
+            await self._flush_stderr_briefly(worker)
+            tail = self._stderr_tail(worker)
+            suffix = f" | stderr: {tail}" if tail else ""
+            raise _TransportClosedError(f"ACP subprocess stdin unavailable{suffix}")
+        worker.next_rpc_id += 1
+        req_id = worker.next_rpc_id
         line = json.dumps(
             {"jsonrpc": "2.0", "id": req_id, "method": method, "params": params},
             ensure_ascii=False, separators=(",", ":"), allow_nan=False,
         )
         try:
-            self._proc.stdin.write((line + "\n").encode("utf-8"))
-            await self._proc.stdin.drain()
+            worker.proc.stdin.write((line + "\n").encode("utf-8"))
+            await worker.proc.stdin.drain()
         except (BrokenPipeError, ConnectionResetError, OSError) as exc:
-            raise _TransportClosedError(f"ACP write failed for {method}: {exc}") from exc
+            await self._flush_stderr_briefly(worker)
+            tail = self._stderr_tail(worker)
+            suffix = f" | stderr: {tail}" if tail else ""
+            raise _TransportClosedError(f"ACP write failed for {method}: {exc}{suffix}") from exc
         return req_id
 
-    async def _read_rpc_line_locked(self, deadline: float) -> dict[str, Any]:
-        if self._proc is None or self._proc.stdout is None:
-            raise _TransportClosedError("ACP subprocess stdout unavailable")
+    async def _read_rpc_line_locked(self, worker: _AcpWorker, deadline: float) -> dict[str, Any]:
+        if worker.proc is None or worker.proc.stdout is None:
+            await self._flush_stderr_briefly(worker)
+            tail = self._stderr_tail(worker)
+            suffix = f" | stderr: {tail}" if tail else ""
+            raise _TransportClosedError(f"ACP subprocess stdout unavailable{suffix}")
         try:
-            raw = await asyncio.wait_for(self._proc.stdout.readline(), timeout=self._remaining_timeout(deadline))
+            raw = await asyncio.wait_for(worker.proc.stdout.readline(), timeout=self._remaining_timeout(deadline))
         except ValueError as exc:
             raise VerktError(f"ACP response line exceeded {MAX_OUTPUT_BYTES} bytes") from exc
         if not raw:
-            raise _TransportClosedError("ACP subprocess closed stdout unexpectedly (EOF)")
+            await self._flush_stderr_briefly(worker)
+            tail = self._stderr_tail(worker)
+            suffix = f" | stderr: {tail}" if tail else ""
+            raise _TransportClosedError(f"ACP subprocess closed stdout unexpectedly (EOF){suffix}")
         if len(raw) > MAX_OUTPUT_BYTES:
             raise VerktError(f"ACP response line exceeded {MAX_OUTPUT_BYTES} bytes")
         try:
@@ -319,6 +446,7 @@ class AcpPersistentBackend:
 
     async def _rpc_call_locked(
         self,
+        worker: _AcpWorker,
         method: str,
         params: dict[str, Any],
         *,
@@ -326,12 +454,12 @@ class AcpPersistentBackend:
         collect_chunks: bool = False,
         session_id: str | None = None,
     ) -> tuple[Any, str]:
-        req_id = await self._send_rpc_locked(method, params)
+        req_id = await self._send_rpc_locked(worker, method, params)
         expected_sid = session_id if session_id is not None else params.get("sessionId")
         chunks: list[str] = []
         total_bytes = 0
         while True:
-            msg = await self._read_rpc_line_locked(deadline)
+            msg = await self._read_rpc_line_locked(worker, deadline)
             if "method" in msg and "id" in msg:
                 raise VerktError(f"Unexpected ACP client callback: {msg.get('method')!r}")
             if "method" in msg:
@@ -371,40 +499,88 @@ class AcpPersistentBackend:
                 raise VerktError(f"ACP JSON-RPC error in {method}: {msg['error']}")
             return msg.get("result"), "".join(chunks)
 
-    async def _create_session_locked(self, resolved_effort: EffortLevel, deadline: float) -> str:
-        assert self._work_dir is not None
+    async def _create_session_locked(self, worker: _AcpWorker, resolved_effort: EffortLevel, deadline: float) -> str:
+        assert worker.work_dir is not None
         res, _ = await self._rpc_call_locked(
-            "session/new", {"cwd": str(self._work_dir), "mcpServers": []}, deadline=deadline,
+            worker, "session/new", {"cwd": str(worker.work_dir), "mcpServers": []}, deadline=deadline,
         )
         sid: object = cast(dict[str, Any], res).get("sessionId") if isinstance(res, dict) else None
         if not isinstance(sid, str) or not sid.strip():
             raise VerktError(f"ACP session/new returned invalid sessionId: {res!r}")
         if self._model is not None:
             await self._rpc_call_locked(
-                "session/set_model", {"sessionId": sid, "modelId": self._model}, deadline=deadline,
+                worker, "session/set_model", {"sessionId": sid, "modelId": self._model}, deadline=deadline,
             )
         await self._rpc_call_locked(
+            worker,
             "session/set_config_option",
             {"sessionId": sid, "configId": "thought_level", "value": resolved_effort},
             deadline=deadline,
         )
         return sid
 
-    async def _execute_turn_locked(
+    async def _acquire_worker(
         self,
+        key: _SessionKey,
+        deadline: float,
+        cancel_event: asyncio.Event | None,
+    ) -> _AcpWorker:
+        cancel_notifier: asyncio.Task[None] | None = None
+        if cancel_event is not None:
+            async def _notify_on_cancel() -> None:
+                await cancel_event.wait()
+                async with self._pool_cond:
+                    self._pool_cond.notify_all()
+
+            cancel_notifier = asyncio.create_task(_notify_on_cancel())
+        try:
+            async with self._pool_cond:
+                while True:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise asyncio.CancelledError("ACP backend call cancelled while waiting for worker")
+                    affinity = next((w for w in self._workers if not w.busy and key in w.sessions), None)
+                    if affinity is not None:
+                        affinity.busy = True
+                        return affinity
+                    idle = next(
+                        (w for w in self._workers if not w.busy and w.proc is not None and w.proc.returncode is None),
+                        None,
+                    )
+                    if idle is None:
+                        idle = next((w for w in self._workers if not w.busy), None)
+                    if idle is not None:
+                        idle.busy = True
+                        return idle
+                    if len(self._workers) < self._max_workers:
+                        worker = _AcpWorker(busy=True)
+                        self._workers.append(worker)
+                        return worker
+                    rem = self._remaining_timeout(deadline)
+                    await asyncio.wait_for(self._pool_cond.wait(), timeout=rem)
+        finally:
+            if cancel_notifier is not None and not cancel_notifier.done():
+                cancel_notifier.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await cancel_notifier
+
+    async def _release_worker(self, worker: _AcpWorker) -> None:
+        async with self._pool_cond:
+            worker.busy = False
+            self._pool_cond.notify_all()
+
+    async def _execute_rpc_turn_locked(
+        self,
+        worker: _AcpWorker,
         *,
+        key: _SessionKey,
         frozen_prefix: Sequence[dict[str, Any]],
         timeline: Sequence[dict[str, Any]],
         ephemeral_tail: Sequence[dict[str, Any]],
         tools: Sequence[dict[str, Any]],
-        purpose: LlmCallPurpose,
         resolved_effort: EffortLevel,
         deadline: float,
-    ) -> tuple[dict[str, Any], int, int, int]:
-        reused_proc = await self._ensure_started_locked(deadline)
-        key: _SessionKey = (
-            _sha256_json(list(frozen_prefix)), _sha256_json(list(tools)), resolved_effort, purpose.value,
-        )
+    ) -> tuple[str, object, _AcpSession, bool, str, int, list[str], list[int]]:
+        reused_proc = await self._ensure_started_locked(worker, deadline)
         tl_hashes = [_sha256_json(m) for m in timeline]
         tl_tokens = [estimate_tokens(_canonical_json(m)) for m in timeline]
         prefix_tokens = estimate_tokens(_canonical_json({
@@ -412,7 +588,7 @@ class AcpPersistentBackend:
         }))
 
         for attempt in range(2):
-            sess = self._sessions.get(key)
+            sess = worker.sessions.get(key)
             can_reuse = (
                 sess is not None
                 and len(tl_hashes) >= len(sess.sent_timeline_hashes)
@@ -420,7 +596,7 @@ class AcpPersistentBackend:
             )
             try:
                 if can_reuse and sess is not None:
-                    self._sessions.move_to_end(key)
+                    worker.sessions.move_to_end(key)
                     delta = list(timeline[len(sess.sent_timeline_hashes) :])
                     prompt_obj: dict[str, Any] = {
                         "instruction": JSON_CONTRACT_PROMPT, "delta_messages": [*delta, *ephemeral_tail],
@@ -428,39 +604,34 @@ class AcpPersistentBackend:
                     cached_tok = sess.sent_prefix_tokens + sum(sess.sent_timeline_tokens)
                     sid, is_delta = sess.session_id, True
                 else:
-                    sid = await self._create_session_locked(resolved_effort, deadline)
+                    sid = await self._create_session_locked(worker, resolved_effort, deadline)
                     prompt_obj = {
                         "instruction": JSON_CONTRACT_PROMPT, "tools": list(tools),
                         "messages": [*frozen_prefix, *timeline, *ephemeral_tail],
                     }
                     cached_tok, is_delta = 0, False
                     sess = _AcpSession(sid, [], prefix_tokens, [])
-                    self._sessions[key] = sess
-                    self._sessions.move_to_end(key)
-                    while len(self._sessions) > self._max_sessions:
-                        self._sessions.popitem(last=False)
+                    worker.sessions[key] = sess
+                    worker.sessions.move_to_end(key)
+                    while len(worker.sessions) > self._max_sessions:
+                        worker.sessions.popitem(last=False)
                 prompt_text = json.dumps(prompt_obj, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
                 result, streamed = await self._rpc_call_locked(
+                    worker,
                     "session/prompt",
                     {"sessionId": sid, "prompt": [{"type": "text", "text": prompt_text}]},
                     deadline=deadline, collect_chunks=True, session_id=sid,
                 )
             except _TransportClosedError:
                 if attempt == 0 and reused_proc:
-                    await self._teardown_locked()
-                    reused_proc = await self._ensure_started_locked(deadline)
+                    await self._teardown_worker_locked(worker)
+                    reused_proc = await self._ensure_started_locked(worker, deadline)
                     continue
                 raise
 
             res_text: object = cast(dict[str, Any], result).get("text") if isinstance(result, dict) else None
             out_text = streamed or (res_text if isinstance(res_text, str) else "")
-            parsed = parse_cli_response(out_text)
-            if is_delta:
-                sess.sent_timeline_hashes.extend(tl_hashes[len(sess.sent_timeline_hashes) :])
-                sess.sent_timeline_tokens.extend(tl_tokens[len(sess.sent_timeline_tokens) :])
-            else:
-                sess.sent_timeline_hashes, sess.sent_timeline_tokens = list(tl_hashes), list(tl_tokens)
-            return parsed, cached_tok + estimate_tokens(prompt_text), cached_tok, estimate_tokens(out_text)
+            return out_text, cast(object, result), sess, is_delta, prompt_text, cached_tok, tl_hashes, tl_tokens
         raise VerktError("ACP transport retry exhausted")
 
     async def complete(
@@ -476,51 +647,85 @@ class AcpPersistentBackend:
         if cancel_event is not None and cancel_event.is_set():
             raise asyncio.CancelledError("ACP backend call cancelled before start")
         resolved_effort = self.resolve_effort(purpose)
+        key: _SessionKey = (
+            _sha256_json(list(frozen_prefix)), _sha256_json(list(tools)), resolved_effort, purpose.value,
+        )
         t0 = time.monotonic()
         deadline = t0 + self._timeout_sec
-        async with self._lock:
-            if cancel_event is not None and cancel_event.is_set():
-                raise asyncio.CancelledError("ACP backend call cancelled while waiting for lock")
-            turn_task = asyncio.create_task(self._execute_turn_locked(
-                frozen_prefix=frozen_prefix, timeline=timeline, ephemeral_tail=ephemeral_tail,
-                tools=tools, purpose=purpose, resolved_effort=resolved_effort, deadline=deadline,
-            ))
-            cancel_task = asyncio.create_task(cancel_event.wait()) if cancel_event is not None else None
-            try:
-                if cancel_task is None:
-                    parsed, in_tok, cached_tok, out_tok = await turn_task
-                else:
-                    done, _ = await asyncio.wait({turn_task, cancel_task}, return_when=asyncio.FIRST_COMPLETED)
-                    if cancel_task in done and cancel_event is not None and cancel_event.is_set():
-                        raise asyncio.CancelledError("ACP backend call cancelled via cancel_event")
-                    parsed, in_tok, cached_tok, out_tok = await turn_task
-            except asyncio.CancelledError:
-                turn_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await turn_task
-                await self._teardown_locked()
-                raise
-            except TimeoutError as exc:
-                turn_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await turn_task
-                await self._teardown_locked()
-                raise VerktError(f"ACP backend timed out after {self._timeout_sec}s") from exc
-            except Exception:
-                if not turn_task.done():
+        try:
+            worker = await self._acquire_worker(key, deadline, cancel_event)
+        except TimeoutError as exc:
+            raise VerktError(f"ACP backend timed out after {self._timeout_sec}s") from exc
+
+        try:
+            async with worker.lock:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise asyncio.CancelledError("ACP backend call cancelled while waiting for worker lock")
+                turn_task = asyncio.create_task(self._execute_rpc_turn_locked(
+                    worker, key=key, frozen_prefix=frozen_prefix, timeline=timeline,
+                    ephemeral_tail=ephemeral_tail, tools=tools, resolved_effort=resolved_effort, deadline=deadline,
+                ))
+                cancel_task = asyncio.create_task(cancel_event.wait()) if cancel_event is not None else None
+                try:
+                    if cancel_task is None:
+                        out_text, result, sess, is_delta, prompt_text, cached_tok, tl_hashes, tl_tokens = (
+                            await turn_task
+                        )
+                    else:
+                        done, _ = await asyncio.wait({turn_task, cancel_task}, return_when=asyncio.FIRST_COMPLETED)
+                        if cancel_task in done and cancel_event is not None and cancel_event.is_set():
+                            raise asyncio.CancelledError("ACP backend call cancelled via cancel_event")
+                        out_text, result, sess, is_delta, prompt_text, cached_tok, tl_hashes, tl_tokens = (
+                            await turn_task
+                        )
+                except asyncio.CancelledError:
                     turn_task.cancel()
                     with contextlib.suppress(asyncio.CancelledError, Exception):
                         await turn_task
-                await self._teardown_locked()
-                raise
-            finally:
-                if cancel_task is not None and not cancel_task.done():
-                    cancel_task.cancel()
+                    await self._teardown_worker_locked(worker)
+                    raise
+                except TimeoutError as exc:
+                    turn_task.cancel()
                     with contextlib.suppress(asyncio.CancelledError, Exception):
-                        await cancel_task
+                        await turn_task
+                    await self._teardown_worker_locked(worker)
+                    raise VerktError(f"ACP backend timed out after {self._timeout_sec}s") from exc
+                except Exception:
+                    if not turn_task.done():
+                        turn_task.cancel()
+                        with contextlib.suppress(asyncio.CancelledError, Exception):
+                            await turn_task
+                    await self._teardown_worker_locked(worker)
+                    raise
+                finally:
+                    if cancel_task is not None and not cancel_task.done():
+                        cancel_task.cancel()
+                        with contextlib.suppress(asyncio.CancelledError, Exception):
+                            await cancel_task
 
+                # Parse model output OUTSIDE transport teardown so malformed JSON/tool args keep worker alive.
+                try:
+                    parsed = parse_cli_response(out_text)
+                except Exception:
+                    worker.sessions.pop(key, None)
+                    raise
+
+                if is_delta:
+                    sess.sent_timeline_hashes.extend(tl_hashes[len(sess.sent_timeline_hashes) :])
+                    sess.sent_timeline_tokens.extend(tl_tokens[len(sess.sent_timeline_tokens) :])
+                else:
+                    sess.sent_timeline_hashes, sess.sent_timeline_tokens = list(tl_hashes), list(tl_tokens)
+        finally:
+            await self._release_worker(worker)
+
+        in_tok, real_cached, write_tok, out_tok = _extract_usage(
+            result,
+            est_in=cached_tok + estimate_tokens(prompt_text),
+            est_cached=cached_tok,
+            est_out=estimate_tokens(out_text),
+        )
         lat_ms = max(0, int((time.monotonic() - t0) * 1000))
         return parsed, LlmUsage(
-            input_tokens=in_tok, cached_input_tokens=cached_tok,
-            cache_write_tokens=0, output_tokens=out_tok, cost_usd=0.0, latency_ms=lat_ms,
+            input_tokens=in_tok, cached_input_tokens=real_cached,
+            cache_write_tokens=write_tok, output_tokens=out_tok, cost_usd=0.0, latency_ms=lat_ms,
         )
