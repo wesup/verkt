@@ -466,10 +466,16 @@ async def test_adapters_scout_dispatch_and_no_recursion(tmp_path: Path) -> None:
         await db.close()
 
 
-async def test_context_adapter_kv_policy_and_prefix_guard(tmp_path: Path) -> None:
+async def test_context_adapter_kv_policy_and_prefix_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     db = SqliteEngine(tmp_path / "kv.db")
     await db.migrate()
     try:
+        real_monotonic = time.monotonic
+        mono_offset = [0.0]
+        monkeypatch.setattr(time, "monotonic", lambda: real_monotonic() + mono_offset[0])
+
         art = SqliteArtifactStore(db, tmp_path / "blobs")
         kv = KvCachePolicy(cache_ttl_sec=300.0, soft_ratio=0.75, hard_ratio=0.90)
         guard = ProviderPrefixGuard()
@@ -490,8 +496,8 @@ async def test_context_adapter_kv_policy_and_prefix_guard(tmp_path: Path) -> Non
         assert 3000 <= soft_out.estimated_tokens < 3600
         assert soft_out.needed is False
 
-        # Expire cache TTL -> now soft pressure DOES compact
-        ctx._last_call_mono = time.monotonic() - 400.0  # pyright: ignore[reportPrivateUsage]
+        # Expire cache TTL by advancing monotonic clock (stays non-negative even on fresh CI VMs with low uptime)
+        mono_offset[0] += 400.0
         expired_out = ctx.check_compaction(soft_tl, current_epoch=0)
         assert expired_out.needed is True
         assert expired_out.next_epoch == 1
