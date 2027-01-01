@@ -70,6 +70,7 @@ from verkt.storage.stores import (
 from verkt_plugins.backend_acp import VALID_EFFORTS, AcpPersistentBackend, EffortLevel, validate_effort
 from verkt_plugins.backend_cli import CliKind, CliSubscriptionBackend
 from verkt_plugins.host_ops import build_host_ops_plugin
+from verkt_plugins.review_loop import execute_with_review, validate_max_review_rounds
 
 VALID_BACKENDS: frozenset[str] = frozenset({
     "openai", "anthropic", "cli-gemini", "cli-claude", "cli-codex", "cli-custom", "acp-agy",
@@ -359,10 +360,12 @@ async def run_agent_task(
     protected_units: Sequence[str] = (),
     mandate_approver: Callable[[ToolIntent, PolicyDecision], Awaitable[str | None]] | None = None,
     system_prompt: str | None = None,
+    max_review_rounds: int = 0,
     cancel_event: asyncio.Event | None = None,
 ) -> dict[str, Any]:
     """Assemble full KernelEngine + OS sandbox + SQLite WAL and run a single task."""
     require_pos_finite_float("timeout_sec", timeout_sec)
+    validated_review_rounds = validate_max_review_rounds(max_review_rounds)
     resolved_effort = validate_effort(
         effort if effort is not None else (os.environ.get("VERKT_EFFORT", "").strip() or "low"),
     )
@@ -437,8 +440,16 @@ async def run_agent_task(
             session_id=f"cli-{run_id[:8]}", lane_key=f"cli:{ws}", prompt=prompt,
             grant=grant, run_id=run_id, worktree_path=str(ws) if gate is not None else None,
         )
-        result = await KernelEngine(deps).run(req, cancel_event=cancel_event)
-        budget = await sessions.get_run_budget(result.run_id)
+        result, review_meta = await execute_with_review(
+            KernelEngine(deps),
+            req,
+            ws=ws,
+            sessions=sessions,
+            max_review_rounds=validated_review_rounds,
+            readonly=readonly,
+            cancel_event=cancel_event,
+        )
+        budget = await sessions.get_run_budget(run_id)
         return {
             "status": result.phase.value,
             "final_text": result.final_output,
@@ -447,6 +458,9 @@ async def run_agent_task(
             "stop_gate_passed": (
                 result.phase == RunPhase.COMPLETED and result.error_code != "STOP_GATE_REJECTED"
             ),
+            "review_rounds": review_meta["review_rounds"],
+            "review_verdict": review_meta["review_verdict"],
+            "review_findings": review_meta["review_findings"],
             "error_code": result.error_code,
             "error_detail": result.error_detail,
         }
@@ -477,6 +491,8 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     p.add_argument("--allow-network", action="store_true", help="Allow network access (default False).")
     p.add_argument("--enable-host-ops", action="store_true", help="Enable Sovereign Host Ops plugin (default False).")
     p.add_argument("--stop-gate", action="store_true", default=None, help="Force AST stop-gate verification.")
+    p.add_argument("--review", action="store_true", help="Enable adversarial RO review loop (default 2 rounds).")
+    p.add_argument("--max-review-rounds", type=int, default=None, help="Max adversarial review rounds (0..5).")
     p.add_argument("--timeout", type=float, default=120.0, help="Backend request timeout in seconds.")
     p.add_argument("prompt", help="Task prompt for the agent.")
     return p.parse_args(argv)
@@ -484,6 +500,7 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parse_args(argv)
+    review_rounds = args.max_review_rounds if args.max_review_rounds is not None else (2 if args.review else 0)
     try:
         out = asyncio.run(
             run_agent_task(
@@ -500,15 +517,19 @@ def main(argv: Sequence[str] | None = None) -> int:
                 timeout_sec=float(args.timeout),
                 allow_network=bool(args.allow_network),
                 enable_host_ops=bool(args.enable_host_ops),
+                max_review_rounds=review_rounds,
             ),
         )
     except Exception as exc:
-        err_payload = {
+        err_payload: dict[str, Any] = {
             "status": "FAILED",
             "final_text": "",
             "total_tokens": 0,
             "cost_usd": 0.0,
             "stop_gate_passed": False,
+            "review_rounds": 0,
+            "review_verdict": "SKIPPED",
+            "review_findings": [],
             "error_code": type(exc).__name__,
             "error_detail": str(exc),
         }

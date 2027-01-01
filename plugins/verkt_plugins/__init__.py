@@ -1,4 +1,4 @@
-"""Verkt external plugins MVP: CLI subscription backend, runner, and MCP server."""
+"""Verkt external plugins MVP: CLI subscription backend, runner, review loop, and MCP server."""
 
 from __future__ import annotations
 
@@ -8,9 +8,19 @@ if TYPE_CHECKING:
     from verkt_plugins.backend_acp import AcpPersistentBackend
     from verkt_plugins.backend_cli import CliSubscriptionBackend
     from verkt_plugins.mcp_server import McpServer
+    from verkt_plugins.review_loop import ReviewFinding, ReviewVerdict, execute_with_review, parse_review_verdict
     from verkt_plugins.runner import run_agent_task
 
-__all__ = ["AcpPersistentBackend", "CliSubscriptionBackend", "McpServer", "run_agent_task"]
+__all__ = [
+    "AcpPersistentBackend",
+    "CliSubscriptionBackend",
+    "McpServer",
+    "ReviewFinding",
+    "ReviewVerdict",
+    "execute_with_review",
+    "parse_review_verdict",
+    "run_agent_task",
+]
 
 
 def __getattr__(name: str) -> Any:
@@ -26,6 +36,10 @@ def __getattr__(name: str) -> Any:
         from verkt_plugins.mcp_server import McpServer
 
         return McpServer
+    if name in ("ReviewFinding", "ReviewVerdict", "execute_with_review", "parse_review_verdict"):
+        from verkt_plugins import review_loop
+
+        return getattr(review_loop, name)
     if name == "run_agent_task":
         from verkt_plugins.runner import run_agent_task
 
