@@ -243,7 +243,7 @@ async def _tool_turns(db: SqliteEngine, session_id: str) -> list[dict[str, Any]]
 async def test_parallel_ro_speedup_semaphore_and_deterministic_order(tmp_path: Path) -> None:
     # 6 RO calls with staggered delays; Semaphore(4) caps peak concurrency at 4,
     # and turns.seq strictly matches raw_tcs order [c0..c5] even though c1 finishes first.
-    delays = {"c0": 0.14, "c1": 0.02, "c2": 0.09, "c3": 0.05, "c4": 0.03, "c5": 0.04}
+    delays = {"c0": 0.28, "c1": 0.04, "c2": 0.18, "c3": 0.10, "c4": 0.06, "c5": 0.08}
     events: list[str] = []
     tools = _TimedToolPort(delays=delays, events=events)
     tcs = [
@@ -266,8 +266,8 @@ async def test_parallel_ro_speedup_semaphore_and_deterministic_order(tmp_path: P
         elapsed = time.monotonic() - t0
         assert res.phase == RunPhase.COMPLETED
         assert res.final_output == "all read"
-        # Speedup: sum(delays) = 0.37s; parallel with sem=4 finishes well under 0.30s
-        assert elapsed < 0.30, f"expected parallel speedup, took {elapsed:.3f}s"
+        # Speedup: sum(delays) = 0.74s; parallel with sem=4 (~0.28s + SQLite overhead) finishes under 0.60s
+        assert elapsed < 0.60, f"expected parallel speedup, took {elapsed:.3f}s"
         assert 2 <= tools.max_in_flight <= 4
 
         # Phase 1: all 6 intents recorded sequentially BEFORE first exec_start
