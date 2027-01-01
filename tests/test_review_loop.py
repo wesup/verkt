@@ -1060,3 +1060,127 @@ def test_runner_build_grant_scales_budget_with_review_rounds(tmp_path: Path) -> 
 def test_parse_review_verdict_rejects_duplicate_json_keys() -> None:
     with pytest.raises(VerktError, match="REVIEW_PARSE_ERROR"):
         parse_review_verdict('{"verdict": "REVISE", "verdict": "APPROVE", "summary": "ok", "findings": []}')
+
+    # Duplicate key in verdict JSON preceded by a benign non-verdict JSON object MUST still fail closed
+    prose_with_dup = (
+        'Checked helper response {"ok": true}.\n'
+        '{"verdict": "REVISE", "verdict": "APPROVE", "summary": "ok", "findings": []}'
+    )
+    with pytest.raises(VerktError, match="REVIEW_PARSE_ERROR"):
+        parse_review_verdict(prose_with_dup)
+
+
+def test_parse_review_verdict_prefers_last_verdict_dict_over_earlier_prose_json() -> None:
+    prose = (
+        'I inspected the endpoint which returns {"ok": true, "count": 3}.\n'
+        'An example payload was ```json\n{"status": "draft"}\n```\n'
+        "Here is my final verdict:\n"
+        '{"verdict": "APPROVE", "summary": "All edge cases handled.", "findings": []}\n'
+        'Trailing note: {"meta": "ignored"}'
+    )
+    parsed = parse_review_verdict(prose)
+    assert parsed.verdict == "APPROVE"
+    assert parsed.summary == "All edge cases handled."
+    assert parsed.findings == ()
+
+
+async def test_review_loop_format_retry_succeeds_after_prose_first_attempt(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    _init_git_repo(ws, {"app.py": "def add(a: int, b: int) -> int:\n    return a - b\n"})
+    reviewer_calls = 0
+
+    def _handler(idx: int, purpose: LlmCallPurpose, timeline: list[dict[str, Any]]) -> dict[str, Any]:
+        nonlocal reviewer_calls
+        if purpose == LlmCallPurpose.MAIN_LOOP:
+            if idx == 0:
+                return {
+                    "content": "Fixing app.py",
+                    "tool_calls": [
+                        {
+                            "id": "tc_w1",
+                            "name": "file",
+                            "arguments": {
+                                "op": "write_new",
+                                "path": "app.py",
+                                "content": "def add(a: int, b: int) -> int:\n    return a + b\n",
+                            },
+                        }
+                    ],
+                }
+            return {"content": "Fixed add().", "tool_calls": []}
+
+        assert purpose == LlmCallPurpose.SUBAGENT_RO
+        reviewer_calls += 1
+        if reviewer_calls == 1:
+            return {"content": "Looks completely fine to me, I approve the change.", "tool_calls": []}
+        # Second call MUST be the format-retry receiving the prior prose snippet
+        assert any("I approve the change." in str(m.get("content", "")) for m in timeline if m.get("role") == "user")
+        return {
+            "content": json.dumps({"verdict": "APPROVE", "summary": "Verified fix.", "findings": []}),
+            "tool_calls": [],
+        }
+
+    backend = _ScriptedBackend(_handler)
+    engine, db, sessions, _grant, req = await _make_engine(tmp_path, ws, backend)
+    try:
+        res, meta = await execute_with_review(
+            engine, req, ws=ws, sessions=sessions, max_review_rounds=2, readonly=False
+        )
+        assert res.phase == RunPhase.COMPLETED
+        assert meta == {"review_rounds": 1, "review_verdict": "APPROVE", "review_findings": []}
+        assert reviewer_calls == 2
+
+        # Verify format-retry subagent has minimal RO tool grant and zero rw_paths
+        rows = await db.run_read(
+            lambda c: [
+                dict(r)
+                for r in c.execute(
+                    "SELECT role, grant_json FROM runs WHERE role = 'subagent_ro' ORDER BY started_at_ms ASC, rowid ASC"
+                ).fetchall()
+            ]
+        )
+        assert len(rows) == 2
+        retry_grant = json.loads(str(rows[1]["grant_json"]))
+        assert retry_grant["allowed_tools"] == ["search"]
+        assert retry_grant["rw_paths"] == []
+    finally:
+        await db.close()
+
+
+async def test_review_loop_format_retry_both_prose_fails_closed(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    _init_git_repo(ws, {"app.py": "X = 1\n"})
+    reviewer_calls = 0
+
+    def _handler(idx: int, purpose: LlmCallPurpose, _timeline: list[dict[str, Any]]) -> dict[str, Any]:
+        nonlocal reviewer_calls
+        if purpose == LlmCallPurpose.MAIN_LOOP:
+            if idx == 0:
+                return {
+                    "content": "Edit",
+                    "tool_calls": [
+                        {
+                            "id": "tc1",
+                            "name": "file",
+                            "arguments": {"op": "write_new", "path": "app.py", "content": "X = 2\n"},
+                        }
+                    ],
+                }
+            return {"content": "Done", "tool_calls": []}
+
+        assert purpose == LlmCallPurpose.SUBAGENT_RO
+        reviewer_calls += 1
+        return {"content": f"Still plain prose attempt {reviewer_calls}, no JSON.", "tool_calls": []}
+
+    backend = _ScriptedBackend(_handler)
+    engine, db, sessions, _grant, req = await _make_engine(tmp_path, ws, backend)
+    try:
+        res, meta = await execute_with_review(
+            engine, req, ws=ws, sessions=sessions, max_review_rounds=2, readonly=False
+        )
+        assert res.phase == RunPhase.FAILED
+        assert res.error_code == "REVIEW_PARSE_ERROR"
+        assert meta == {"review_rounds": 1, "review_verdict": "PARSE_ERROR", "review_findings": []}
+        assert reviewer_calls == 2
+    finally:
+        await db.close()

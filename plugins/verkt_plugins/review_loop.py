@@ -14,7 +14,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Literal, cast
 
-from verkt.domain.models import RunPhase, VerktError
+from verkt.domain.models import RunPhase, TaintLevel, VerktError
 from verkt.kernel.engine import KernelEngine
 from verkt.kernel.ports import RunRequest, RunResult
 from verkt.security.sanitizer import clean_cut_redact, sanitize_untrusted_input
@@ -32,7 +32,9 @@ _MAX_UNTRACKED_FILE_BYTES = 65_536
 _MAX_UNTRACKED_FILES = 64
 _MAX_BRACE_SCAN_ATTEMPTS = 32
 _MAX_BRACE_SCAN_CHARS = 65_536
+_MAX_RETRY_SNIPPET_CHARS = 8_000
 _REVIEWER_TOOLS: frozenset[str] = frozenset({"file", "search", "shell"})
+_FORMAT_RETRY_TOOLS: frozenset[str] = frozenset({"search"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -183,13 +185,36 @@ async def collect_worktree_diff(ws: Path, base_sha: str) -> str:
     return await asyncio.to_thread(_collect_worktree_diff_sync, ws, base_sha)
 
 
+class _DuplicateJsonKeyError(ValueError):
+    """Raised when a JSON object contains duplicate keys."""
+
+
 def _reject_nonfinite(token: str) -> Any:
     raise ValueError(f"Non-finite JSON constant rejected: {token!r}")
 
 
 def _extract_json_object(raw_text: str) -> dict[str, Any]:
     text = raw_text.strip()
-    candidates: list[str] = [text]
+
+    def _reject_dup_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in out:
+                raise _DuplicateJsonKeyError(f"Duplicate JSON key: {k!r}")
+            out[k] = v
+        return out
+
+    if text:
+        try:
+            direct = json.loads(text, parse_constant=_reject_nonfinite, object_pairs_hook=_reject_dup_keys)
+            if isinstance(direct, dict):
+                return cast(dict[str, Any], direct)
+        except _DuplicateJsonKeyError as exc:
+            raise VerktError(f"REVIEW_PARSE_ERROR: {exc}") from exc
+        except (ValueError, RecursionError):
+            pass
+
+    found: list[tuple[int, dict[str, Any]]] = []
     pos = 0
     while True:
         fence_start = text.find("```", pos)
@@ -201,42 +226,44 @@ def _extract_json_object(raw_text: str) -> dict[str, Any]:
         fence_end = text.find("```", nl + 1)
         if fence_end == -1:
             break
-        candidates.append(text[nl + 1 : fence_end].strip())
+        block = text[nl + 1 : fence_end].strip()
+        if block:
+            try:
+                obj = json.loads(block, parse_constant=_reject_nonfinite, object_pairs_hook=_reject_dup_keys)
+                if isinstance(obj, dict):
+                    found.append((fence_start, cast(dict[str, Any], obj)))
+            except _DuplicateJsonKeyError as exc:
+                raise VerktError(f"REVIEW_PARSE_ERROR: {exc}") from exc
+            except (ValueError, RecursionError):
+                pass
         pos = fence_end + 3
 
-    def _reject_dup_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-        out: dict[str, Any] = {}
-        for k, v in pairs:
-            if k in out:
-                raise ValueError(f"Duplicate JSON key: {k!r}")
-            out[k] = v
-        return out
-
     decoder = json.JSONDecoder(parse_constant=_reject_nonfinite, object_pairs_hook=_reject_dup_keys)
-    for cand in candidates:
-        if not cand:
-            continue
-        try:
-            obj = json.loads(cand, parse_constant=_reject_nonfinite, object_pairs_hook=_reject_dup_keys)
-            if isinstance(obj, dict):
-                return cast(dict[str, Any], obj)
-        except (ValueError, RecursionError):
-            pass
-
     scan_text = text[:_MAX_BRACE_SCAN_CHARS]
     brace = scan_text.find("{")
     attempts = 0
     while brace != -1 and attempts < _MAX_BRACE_SCAN_ATTEMPTS:
         attempts += 1
         try:
-            obj, _ = decoder.raw_decode(scan_text, brace)
+            obj, end_pos = decoder.raw_decode(scan_text, brace)
             if isinstance(obj, dict):
-                return cast(dict[str, Any], obj)
+                found.append((brace, cast(dict[str, Any], obj)))
+            brace = scan_text.find("{", end_pos)
+            continue
+        except _DuplicateJsonKeyError as exc:
+            raise VerktError(f"REVIEW_PARSE_ERROR: {exc}") from exc
         except (ValueError, RecursionError):
             pass
         brace = scan_text.find("{", brace + 1)
 
-    raise VerktError("REVIEW_PARSE_ERROR: reviewer output does not contain a valid JSON object")
+    if not found:
+        raise VerktError("REVIEW_PARSE_ERROR: reviewer output does not contain a valid JSON object")
+
+    found.sort(key=lambda item: item[0])
+    for _, candidate in reversed(found):
+        if "verdict" in candidate:
+            return candidate
+    return found[0][1]
 
 
 def parse_review_verdict(raw_text: str) -> ReviewVerdict:
@@ -306,6 +333,59 @@ def _build_reviewer_prompt(original_prompt: str, diff_text: str, *, round_idx: i
         '"findings": [{"severity": "high"|"medium"|"low", "location": "file:line", "issue": "...", "fix": "..."}]}\n'
         "Rules: APPROVE MUST have findings: []; REVISE MUST have at least one finding."
     )
+
+
+def _build_format_retry_prompt(prior_output: str, parse_error: str) -> str:
+    snippet = prior_output.strip()[:_MAX_RETRY_SNIPPET_CHARS]
+    return (
+        "Your previous review response could not be parsed as a valid verdict JSON.\n"
+        f"Parse error: {parse_error}\n\n"
+        "## Previous Review Output\n"
+        f"{snippet}\n\n"
+        "Do NOT call any tools. Return ONLY a single strict JSON object matching this exact schema "
+        "(no markdown fences, no prose, no duplicate keys):\n"
+        '{"verdict": "APPROVE"|"REVISE", "summary": "...", '
+        '"findings": [{"severity": "high"|"medium"|"low", "location": "file:line", "issue": "...", "fix": "..."}]}\n'
+        "Rules: APPROVE MUST have findings: []; REVISE MUST have at least one finding."
+    )
+
+
+async def _parse_or_retry_verdict(
+    engine: KernelEngine,
+    req: RunRequest,
+    *,
+    cur_result: RunResult,
+    root_run_id: str,
+    cur_taint: TaintLevel,
+    ws: Path,
+    raw_output: str,
+    cancel_event: asyncio.Event | None,
+) -> tuple[ReviewVerdict | None, str | None, TaintLevel]:
+    """Parse reviewer verdict; if non-empty output fails parsing, run one RO format-retry."""
+    try:
+        return parse_review_verdict(raw_output), None, cur_taint
+    except VerktError as exc:
+        if not isinstance(cast(object, raw_output), str) or not raw_output.strip():
+            return None, str(exc), cur_taint
+
+        retry_res, retry_taint = await engine.run_subagent(
+            parent_run_id=cur_result.run_id,
+            root_run_id=root_run_id,
+            parent_grant=req.grant,
+            parent_taint=cur_taint,
+            role="subagent_ro",
+            prompt=_build_format_retry_prompt(raw_output, str(exc)),
+            allowed_tools=_FORMAT_RETRY_TOOLS,
+            rw_paths=(),
+            worktree_path=str(ws),
+            cancel_event=cancel_event,
+        )
+        if retry_res.phase != RunPhase.COMPLETED:
+            return None, str(exc), retry_taint
+        try:
+            return parse_review_verdict(retry_res.final_output), None, retry_taint
+        except VerktError as retry_exc:
+            return None, str(retry_exc), retry_taint
 
 
 def _build_fix_prompt(parsed: ReviewVerdict, *, round_idx: int) -> str:
@@ -441,15 +521,23 @@ async def execute_with_review(
                 findings=[],
             )
 
-        try:
-            parsed = parse_review_verdict(sub_res.final_output)
-        except VerktError as exc:
+        parsed, parse_err, cur_taint = await _parse_or_retry_verdict(
+            engine,
+            req,
+            cur_result=cur_result,
+            root_run_id=root_run_id,
+            cur_taint=cur_taint,
+            ws=ws,
+            raw_output=sub_res.final_output,
+            cancel_event=cancel_event,
+        )
+        if parsed is None:
             return await _fail_review(
                 sessions,
                 cur_result,
                 taint=cur_taint,
                 error_code="REVIEW_PARSE_ERROR",
-                error_detail=str(exc),
+                error_detail=parse_err or "REVIEW_PARSE_ERROR: invalid reviewer output",
                 round_idx=round_idx,
                 review_verdict="PARSE_ERROR",
                 findings=[],
